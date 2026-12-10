@@ -208,6 +208,19 @@ impl From<uuid::Error> for ApiError {
     }
 }
 
+impl From<sole_writer::WriteError> for ApiError {
+    fn from(error: sole_writer::WriteError) -> Self {
+        match error {
+            sole_writer::WriteError::Unavailable => Self::DatabaseUnavailable,
+            sole_writer::WriteError::OutcomeUnknown => Self::DatabaseOutcomeUnknown,
+            sole_writer::WriteError::Database(err) => Self::Database(err),
+            sole_writer::WriteError::Invariant(message) => {
+                Self::Internal(format!("Database invariant violated: {message}"))
+            }
+        }
+    }
+}
+
 pub type ApiResult<T> = Result<T, ApiError>;
 
 #[cfg(test)]
@@ -278,5 +291,25 @@ mod tests {
             ApiError::Database(sqlx::Error::PoolClosed).client_message(),
             "Database operation failed"
         );
+    }
+
+    #[test]
+    fn sole_writer_errors_map_to_expected_api_errors() {
+        assert!(matches!(
+            ApiError::from(sole_writer::WriteError::Unavailable),
+            ApiError::DatabaseUnavailable
+        ));
+        assert!(matches!(
+            ApiError::from(sole_writer::WriteError::OutcomeUnknown),
+            ApiError::DatabaseOutcomeUnknown
+        ));
+        assert!(matches!(
+            ApiError::from(sole_writer::WriteError::Database(sqlx::Error::PoolClosed)),
+            ApiError::Database(sqlx::Error::PoolClosed)
+        ));
+        let invariant = ApiError::from(sole_writer::WriteError::Invariant("broken"));
+        assert!(matches!(invariant, ApiError::Internal(_)));
+        assert_eq!(invariant.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(invariant.error_type(), "internal_error");
     }
 }

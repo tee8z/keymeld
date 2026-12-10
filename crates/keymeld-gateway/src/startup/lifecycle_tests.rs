@@ -15,6 +15,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -62,8 +63,8 @@ async fn open_runtime(
 }
 
 fn start_writer(runtime: &mut ApplicationRuntime, writer: DatabaseWriter) {
-    let (shutdown, receiver) = oneshot::channel();
-    runtime.writer = Some(tokio::spawn(writer.run(receiver)));
+    let shutdown = CancellationToken::new();
+    runtime.writer = Some(tokio::spawn(writer.run(shutdown.clone())));
     runtime.writer_shutdown = Some(shutdown);
 }
 
@@ -83,7 +84,7 @@ async fn serve_http(
             .with_graceful_shutdown(async move {
                 receiver.await.unwrap();
                 assert!(
-                    !db.is_writer_available(),
+                    !db.is_ready().await,
                     "HTTP drain began before readiness was disabled"
                 );
                 let _ = observed.send(());
@@ -112,7 +113,7 @@ async fn post_nonce(address: SocketAddr) -> String {
 }
 
 async fn assert_database_closed(db: &Database) {
-    assert!(!db.is_writer_available());
+    assert!(!db.is_ready().await);
     assert!(matches!(
         bounded(db.get_stats()).await,
         Err(ApiError::Database(sqlx::Error::PoolClosed))
@@ -175,11 +176,11 @@ async fn shutdown_drains_http_then_coordinator_then_writer_and_preserves_commits
     let running = tokio::spawn(runtime.run_until_stopped());
     let request = tokio::spawn(post_nonce(address));
     bounded(admitted.notified()).await;
-    assert!(db.is_writer_available());
+    assert!(db.is_ready().await);
 
     requested.send(()).unwrap();
     bounded(http_stopping).await.unwrap();
-    assert!(!db.is_writer_available());
+    assert!(!db.is_ready().await);
     assert!(matches!(
         coordinator_observed.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -233,7 +234,7 @@ async fn unexpected_successful_writer_completion_fails_the_application_and_stops
 
     // A clean writer return is still fatal unless application shutdown asked
     // for it. No process shutdown request is sent in this test.
-    runtime.writer_shutdown.take().unwrap().send(()).unwrap();
+    runtime.writer_shutdown.take().unwrap().cancel();
     let error = bounded(runtime.run_until_stopped()).await.unwrap_err();
     assert!(
         error
@@ -251,12 +252,12 @@ async fn unexpected_successful_writer_completion_fails_the_application_and_stops
 async fn writer_panic_fails_the_application_and_stops_http() {
     let directory = tempfile::tempdir().unwrap();
     let (mut runtime, writer, _requested) = open_runtime(&config(&directory)).await;
-    let (shutdown, receiver) = oneshot::channel();
+    let shutdown = CancellationToken::new();
     let (panic_writer, panicked) = oneshot::channel();
-    runtime.writer_shutdown = Some(shutdown);
+    runtime.writer_shutdown = Some(shutdown.clone());
     runtime.writer = Some(tokio::spawn(async move {
         tokio::select! {
-            result = writer.run(receiver) => result,
+            result = writer.run(shutdown) => result,
             _ = panicked => panic!("injected database writer failure"),
         }
     }));
@@ -281,7 +282,7 @@ async fn writer_panic_fails_the_application_and_stops_http() {
     );
     bounded(http_stopping).await.unwrap();
     bounded(http_finished).await.unwrap();
-    assert!(!db.is_writer_available());
+    assert!(!db.is_ready().await);
     assert!(matches!(
         bounded(
             db.claim_request_auth_nonce("after-writer-panic".into(), now_timestamp_secs().unwrap())
@@ -365,6 +366,9 @@ async fn shutdown_timeout_aborts_and_awaits_owned_tasks_and_reports_unknown_outc
         signal_started.await.unwrap();
     })
     .await;
+    // Hold the sole writer so an admitted write stays in flight until shutdown aborts it.
+    let (reached, _release) = db.mutations_for_test().hold();
+    bounded(reached).await.unwrap();
     let mut accepted = Box::pin(
         db.claim_request_auth_nonce("unknown-on-timeout".into(), now_timestamp_secs().unwrap()),
     );
@@ -378,7 +382,7 @@ async fn shutdown_timeout_aborts_and_awaits_owned_tasks_and_reports_unknown_outc
             .contains("accepted operation outcomes may be unknown"),
         "{error:#}"
     );
-    assert!(!db.is_writer_available());
+    assert!(!db.is_ready().await);
     // These must already be complete when shutdown returns; another await
     // could let detached tasks finish and conceal a missing join in shutdown.
     assert_eq!(http_dropped.try_recv(), Ok(()));
