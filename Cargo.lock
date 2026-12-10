@@ -2747,12 +2747,14 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
+ "sole-writer",
  "sqlx",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "toml 0.9.11+spec-1.1.0",
  "tower-http 0.7.1",
  "tracing",
@@ -4328,6 +4330,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "sole-writer"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e9fbe7dd42d5912e9415e656bc28c8f85f56d0409d7906d6c45542de2581906"
+dependencies = [
+ "anyhow",
+ "futures",
+ "sole-writer-macros",
+ "sqlx",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "sole-writer-macros"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c29f97fc756a1fd9d529bee6ee0f927aa85b70f00f66b219a23ef96e320f14c8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.112",
+]
+
+[[package]]
 name = "spin"
 version = "0.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4831,6 +4861,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

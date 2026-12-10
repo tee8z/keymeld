@@ -42,6 +42,7 @@ use tokio::{
     task::{JoinError, JoinHandle},
     time::{timeout, timeout_at, Instant},
 };
+use tokio_util::sync::CancellationToken;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, SecurityScheme};
 use utoipa::OpenApi;
 
@@ -226,7 +227,7 @@ struct ApplicationRuntime {
     coordinator: Option<JoinHandle<Result<(), ApiError>>>,
     coordinator_shutdown: Option<oneshot::Sender<()>>,
     writer: Option<JoinHandle<Result<()>>>,
-    writer_shutdown: Option<oneshot::Sender<()>>,
+    writer_shutdown: Option<CancellationToken>,
     shutdown_timeout: Duration,
 }
 
@@ -253,7 +254,7 @@ impl Application {
                 return Err(error.context("Failed to initialize database"));
             }
         };
-        let (writer_shutdown, receiver) = oneshot::channel();
+        let writer_shutdown = CancellationToken::new();
         let mut runtime = ApplicationRuntime {
             db: db.clone(),
             requested,
@@ -262,7 +263,7 @@ impl Application {
             http_shutdown: None,
             coordinator: None,
             coordinator_shutdown: None,
-            writer: Some(tokio::spawn(writer.run(receiver))),
+            writer: Some(tokio::spawn(writer.run(writer_shutdown.clone()))),
             writer_shutdown: Some(writer_shutdown),
             shutdown_timeout: SHUTDOWN_TIMEOUT,
         };
@@ -740,7 +741,7 @@ impl ApplicationRuntime {
             Ok(())
         };
         if let Some(shutdown) = self.writer_shutdown.take() {
-            let _ = shutdown.send(());
+            shutdown.cancel();
         }
         let writer = if self.writer.is_some() {
             task_result("Database writer", wait_for_task(&mut self.writer).await)
@@ -1878,7 +1879,7 @@ mod tests {
                 max_connections: 5,
                 connection_timeout_secs: 5,
                 idle_timeout_secs: Some(30),
-                enable_wal_mode: Some(false),
+                enable_wal_mode: Some(true),
             },
             enclaves: EnclaveConfig {
                 enclaves: vec![

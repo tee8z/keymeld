@@ -6,6 +6,7 @@ use crate::{
     config::DatabaseConfig,
     encrypted_data::{SigningEnclaveData, SigningSessionData},
     errors::ApiError,
+    metrics::Metrics,
     session::{
         keygen::{KeygenCollectingParticipants, KeygenReserved, KeygenSessionStatus},
         signing::{SigningCollectingParticipants, SigningSessionStatus},
@@ -25,24 +26,10 @@ use keymeld_sdk::{
     ReserveKeygenSessionRequest,
 };
 use secp256k1::PublicKey;
-use sqlx::{
-    sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions},
-    Connection, FromRow, SqliteConnection,
-};
-use std::{
-    collections::BTreeMap,
-    str::FromStr,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use sqlx::{FromRow, SqliteConnection};
+use std::{collections::BTreeMap, fmt, future::Future, sync::Arc, time::Duration};
 use time::OffsetDateTime;
-use tokio::{
-    fs::create_dir_all,
-    sync::{mpsc, oneshot},
-};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 pub struct DbUtils;
@@ -51,6 +38,11 @@ impl DbUtils {
     pub fn current_timestamp() -> i64 {
         OffsetDateTime::now_utc().unix_timestamp()
     }
+}
+
+fn unix_timestamp_u64(now: OffsetDateTime) -> Result<u64, ApiError> {
+    u64::try_from(now.unix_timestamp())
+        .map_err(|_| ApiError::Internal("System clock precedes Unix epoch".to_string()))
 }
 
 pub struct StoreUserKeyParams<'a> {
@@ -86,59 +78,76 @@ pub struct CreatePendingKeyImportParams<'a> {
 
 const WRITE_QUEUE_CAPACITY: usize = 1024;
 
-type WriteOperation = Box<dyn for<'a> FnOnce(&'a mut SqliteConnection) -> BoxFuture<'a, ()> + Send>;
-
-#[derive(Debug)]
 pub struct DatabaseWriter {
-    connection: SqliteConnection,
-    readers: SqlitePool,
-    commands: mpsc::Receiver<WriteOperation>,
-    ready: Arc<AtomicBool>,
+    inner: Option<sole_writer::Writer>,
+    closing: CancellationToken,
+}
+
+impl fmt::Debug for DatabaseWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatabaseWriter")
+            .field("running", &self.inner.is_some())
+            .field("closing", &self.closing.is_cancelled())
+            .finish()
+    }
 }
 
 impl DatabaseWriter {
     /// The process owner must supervise this task and signal it only after
     /// request handlers and background producers have drained.
-    pub async fn run(mut self, mut shutdown: oneshot::Receiver<()>) -> Result<()> {
-        let result = loop {
-            let command = tokio::select! {
-                biased;
-                signal = &mut shutdown => {
-                    break signal.context("Database writer shutdown sender dropped");
-                }
-                command = self.commands.recv() => {
-                    match command {
-                        Some(command) => command,
-                        None => break Err(anyhow::anyhow!("Database writer command channel closed unexpectedly")),
-                    }
-                }
-            };
-            command(&mut self.connection).await;
+    pub async fn run(mut self, shutdown: CancellationToken) -> Result<()> {
+        let inner = self
+            .inner
+            .take()
+            .expect("DatabaseWriter::run must only be called once");
+        let inner_shutdown = CancellationToken::new();
+        let run = inner.run(inner_shutdown.clone());
+        tokio::pin!(run);
+        let result = tokio::select! {
+            biased;
+            result = &mut run => result,
+            () = shutdown.cancelled() => {
+                self.closing.cancel();
+                inner_shutdown.cancel();
+                run.await
+            }
         };
+        self.closing.cancel();
+        result
+    }
 
-        self.ready.store(false, Ordering::Release);
-        self.commands.close();
-        // Once admitted, a write belongs to this task even if its caller has
-        // disconnected. Closing the receiver rejects new work but retains it.
-        while let Some(command) = self.commands.recv().await {
-            command(&mut self.connection).await;
+    #[cfg(test)]
+    pub(crate) async fn abort_for_test(mut self) {
+        self.closing.cancel();
+        if let Some(inner) = self.inner.take() {
+            inner.abort_for_test().await;
         }
-        self.readers.close().await;
-        let close = self.connection.close().await;
-        result?;
-        close.context("Failed to close database writer")?;
-        Ok(())
     }
 }
 
-#[derive(Clone, Debug)]
+impl Drop for DatabaseWriter {
+    fn drop(&mut self) {
+        self.closing.cancel();
+    }
+}
+
+#[derive(Clone)]
 pub struct Database {
-    // Request handlers can only read here; the writer owns the sole writable
-    // connection. Clones share command admission instead of creating writers.
-    pool: SqlitePool,
+    // Request handlers can only read via `inner.readers()`; the sole writer task
+    // owns the single writable connection. Clones share bounded admission.
+    inner: sole_writer::Database,
     path: String,
-    commands: mpsc::Sender<WriteOperation>,
-    ready: Arc<AtomicBool>,
+    closing: CancellationToken,
+    waiting_timeout: Duration,
+}
+
+impl fmt::Debug for Database {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Database")
+            .field("path", &self.path)
+            .field("closing", &self.closing.is_cancelled())
+            .finish()
+    }
 }
 
 impl Database {
@@ -162,61 +171,59 @@ impl Database {
             config.connection_timeout_secs > 0,
             "Database connection timeout must be positive"
         );
-        if let Some(parent) = std::path::Path::new(&config.path).parent() {
-            create_dir_all(parent)
-                .await
-                .with_context(|| format!("Failed to create database directory: {parent:?}"))?;
+        let queue_wait = Duration::from_secs(config.connection_timeout_secs);
+        anyhow::ensure!(
+            tokio::time::Instant::now()
+                .checked_add(queue_wait)
+                .is_some(),
+            "Database connection timeout must fit the monotonic clock"
+        );
+        if config.enable_wal_mode == Some(false) {
+            warn!(
+                "database.enable_wal_mode=false is ignored because sole-writer always uses SQLite WAL mode"
+            );
         }
 
-        let mut options = SqliteConnectOptions::from_str(&format!("sqlite:{}", config.path))?
-            .create_if_missing(true);
+        let options = sole_writer::OpenOptions::new(&config.path, capacity)
+            .reader_max_connections(config.max_connections)
+            .lock_wait(sole_writer::DEFAULT_LOCK_WAIT)
+            .health_wait(sole_writer::DEFAULT_HEALTH_WAIT)
+            .queue_wait(queue_wait);
+        let observer: Arc<dyn sole_writer::WriterObserver> = Arc::new(Metrics);
 
-        if config.enable_wal_mode.unwrap_or(true) {
-            options = options.pragma("journal_mode", "WAL");
-        }
+        let (inner, writer) = sole_writer::Database::open(
+            options,
+            async |connection| {
+                // Preserve KeyMeld's writer tuning pragmas on the sole writable connection.
+                sqlx::query("PRAGMA cache_size = -64000;")
+                    .execute(&mut *connection)
+                    .await
+                    .context("Failed to configure SQLite cache_size")?;
+                sqlx::query("PRAGMA temp_store = MEMORY;")
+                    .execute(&mut *connection)
+                    .await
+                    .context("Failed to configure SQLite temp_store")?;
+                sqlx::migrate!("./migrations")
+                    .run_direct(None, connection, false)
+                    .await
+                    .context("Failed to run database migrations")?;
+                Ok(())
+            },
+            observer,
+        )
+        .await
+        .context("Failed to initialize database")?;
 
-        options = options
-            .pragma("synchronous", "FULL")
-            .pragma("busy_timeout", "5000")
-            .pragma("cache_size", "-64000")
-            .pragma("foreign_keys", "ON")
-            .pragma("temp_store", "MEMORY");
-
-        let mut connection = SqliteConnection::connect_with(&options)
-            .await
-            .context("Failed to open database writer")?;
-        sqlx::migrate!("./migrations")
-            .run_direct(None, &mut connection, false)
-            .await
-            .context("Failed to run database migrations")?;
-
-        let pool = SqlitePoolOptions::new()
-            .max_connections(config.max_connections)
-            .acquire_timeout(Duration::from_secs(config.connection_timeout_secs))
-            .idle_timeout(config.idle_timeout_secs.map(Duration::from_secs))
-            .connect_with(
-                SqliteConnectOptions::from_str(&format!("sqlite:{}", config.path))?
-                    .read_only(true)
-                    .pragma("query_only", "ON")
-                    .pragma("foreign_keys", "ON")
-                    .busy_timeout(Duration::from_secs(5)),
-            )
-            .await
-            .context("Failed to create database connection pool")?;
-
-        let (commands, receiver) = mpsc::channel(capacity);
-        let ready = Arc::new(AtomicBool::new(true));
+        let closing = CancellationToken::new();
         let writer = DatabaseWriter {
-            connection,
-            readers: pool.clone(),
-            commands: receiver,
-            ready: ready.clone(),
+            inner: Some(writer),
+            closing: closing.clone(),
         };
         let db = Self {
-            pool,
+            inner,
             path: config.path.clone(),
-            commands,
-            ready,
+            closing,
+            waiting_timeout: queue_wait,
         };
 
         info!("Database initialized successfully at: {}", config.path);
@@ -230,102 +237,124 @@ impl Database {
     #[cfg(test)]
     pub(crate) async fn new(config: &DatabaseConfig) -> Result<Self> {
         let (database, writer) = Self::open(config).await?;
-        let (shutdown, receiver) = oneshot::channel();
+        let shutdown = CancellationToken::new();
         tokio::spawn(async move {
-            let _shutdown = shutdown;
-            let _ = writer.run(receiver).await;
+            let _ = writer.run(shutdown).await;
         });
         Ok(database)
     }
 
     pub fn stop_readiness(&self) {
-        self.ready.store(false, Ordering::Release);
+        self.inner.stop_readiness();
     }
 
-    pub fn is_writer_available(&self) -> bool {
-        self.ready.load(Ordering::Acquire) && !self.commands.is_closed()
+    pub async fn is_ready(&self) -> bool {
+        !self.closing.is_cancelled() && self.inner.is_ready().await
     }
 
-    fn write_operation<T, F>(
-        operation: F,
-    ) -> (WriteOperation, oneshot::Receiver<Result<T, ApiError>>)
-    where
-        T: Send + 'static,
-        F: for<'a> FnOnce(&'a mut SqliteConnection) -> BoxFuture<'a, Result<T, ApiError>>
-            + Send
-            + 'static,
-    {
-        let (reply, response) = oneshot::channel();
-        let command: WriteOperation = Box::new(move |connection| {
-            Box::pin(async move {
-                let result = operation(connection).await;
-                let _ = reply.send(result);
-            })
-        });
-        (command, response)
+    #[cfg(test)]
+    pub(crate) fn mutations_for_test(&self) -> &sole_writer::MutationSender {
+        self.inner.mutations()
     }
 
     async fn execute<T, F>(&self, operation: F) -> Result<T, ApiError>
     where
         T: Send + 'static,
-        F: for<'a> FnOnce(&'a mut SqliteConnection) -> BoxFuture<'a, Result<T, ApiError>>
+        F: for<'a> FnOnce(
+                &'a mut SqliteConnection,
+                OffsetDateTime,
+            ) -> BoxFuture<'a, Result<T, ApiError>>
             + Send
             + 'static,
     {
-        let (command, response) = Self::write_operation(operation);
-        self.commands
-            .try_send(command)
-            .map_err(|_| ApiError::DatabaseUnavailable)?;
-        response
-            .await
-            .map_err(|_| ApiError::DatabaseOutcomeUnknown)?
+        if self.closing.is_cancelled() {
+            sole_writer::WriterObserver::on_outcome(&Metrics, sole_writer::WriteOutcome::Rejected);
+            return Err(ApiError::DatabaseUnavailable);
+        }
+        self.inner.write(operation).await
     }
 
-    // Coordinator work is already bounded and may have changed enclave state.
-    // Backpressure must retain its result and any session lease until persisted.
-    async fn execute_waiting<T, F>(&self, operation: F) -> Result<T, ApiError>
+    // Coordinator and KMS archival work is already bounded and may have changed
+    // enclave state. Retry temporary queue-full rejections while the writer is
+    // open so backpressure retains its result and any session lease until
+    // persisted, while failing fast once writer shutdown starts.
+    async fn retry_while_open<T, F, Fut>(&self, mut attempt: F) -> Result<T, ApiError>
     where
-        T: Send + 'static,
-        F: for<'a> FnOnce(&'a mut SqliteConnection) -> BoxFuture<'a, Result<T, ApiError>>
-            + Send
-            + 'static,
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, ApiError>>,
     {
-        let (command, response) = Self::write_operation(operation);
-        self.commands
-            .send(command)
-            .await
-            .map_err(|_| ApiError::DatabaseUnavailable)?;
-        response
-            .await
-            .map_err(|_| ApiError::DatabaseOutcomeUnknown)?
+        let mut backoff = Duration::from_millis(5);
+        let deadline = tokio::time::Instant::now().checked_add(self.waiting_timeout);
+        let mut first_attempt = true;
+        loop {
+            if self.closing.is_cancelled() {
+                sole_writer::WriterObserver::on_outcome(
+                    &Metrics,
+                    sole_writer::WriteOutcome::Rejected,
+                );
+                return Err(ApiError::DatabaseUnavailable);
+            }
+            if !first_attempt {
+                if let Some(deadline) = deadline {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(ApiError::DatabaseUnavailable);
+                    }
+                }
+            }
+            first_attempt = false;
+            match attempt().await {
+                Err(ApiError::DatabaseUnavailable) if !self.closing.is_cancelled() => {
+                    let sleep_for = match deadline {
+                        Some(deadline) => {
+                            let now = tokio::time::Instant::now();
+                            let Some(remaining) = deadline.checked_duration_since(now) else {
+                                return Err(ApiError::DatabaseUnavailable);
+                            };
+                            if remaining.is_zero() {
+                                return Err(ApiError::DatabaseUnavailable);
+                            }
+                            backoff.min(remaining)
+                        }
+                        None => backoff,
+                    };
+                    tokio::select! {
+                        biased;
+                        () = self.closing.cancelled() => return Err(ApiError::DatabaseUnavailable),
+                        () = tokio::time::sleep(sleep_for) => {}
+                    }
+                    backoff = (backoff * 2).min(Duration::from_millis(50));
+                }
+                result => return result,
+            }
+        }
     }
 
     pub async fn get_stats(&self) -> Result<DatabaseStats, ApiError> {
         let keygen_session_count: i64 =
             sqlx::query_scalar!("SELECT COUNT(keygen_session_id) as count FROM keygen_sessions")
-                .fetch_one(&self.pool)
+                .fetch_one(self.inner.readers())
                 .await?;
 
         let signing_session_count: i64 =
             sqlx::query_scalar!("SELECT COUNT(signing_session_id) as count FROM signing_sessions")
-                .fetch_one(&self.pool)
+                .fetch_one(self.inner.readers())
                 .await?;
 
         let active_keygen_sessions: i64 = sqlx::query_scalar!(
             "SELECT COUNT(keygen_session_id) as count FROM keygen_sessions WHERE status_name NOT IN ('completed', 'failed')"
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.inner.readers())
         .await?;
 
         let active_signing_sessions: i64 = sqlx::query_scalar!(
             "SELECT COUNT(signing_session_id) as count FROM signing_sessions WHERE status_name NOT IN ('completed', 'failed')"
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.inner.readers())
         .await?;
 
         let total_participants: i64 =
             sqlx::query_scalar!("SELECT COUNT(id) as count FROM keygen_participants")
-                .fetch_one(&self.pool)
+                .fetch_one(self.inner.readers())
                 .await?;
 
         let database_size = std::fs::metadata(&self.path)
@@ -345,24 +374,25 @@ impl Database {
     }
 
     pub async fn health_check(&self) -> Result<(), ApiError> {
-        if !self.is_writer_available() {
+        if !self.is_ready().await {
             return Err(ApiError::DatabaseUnavailable);
         }
-        sqlx::query!("SELECT 1 as health_check")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| ApiError::database(format!("Database health check failed: {e}")))?;
+        Ok(())
+    }
 
-        // Verify database page structure integrity
-        let result: String = sqlx::query_scalar("PRAGMA quick_check;")
-            .fetch_one(&self.pool)
+    /// Verify SQLite page structure integrity via `PRAGMA quick_check`.
+    /// Kept off hot/unauthenticated health probes so it cannot amplify load or
+    /// compete with readiness probes when the read pool is saturated.
+    pub async fn integrity_check(&self) -> Result<(), ApiError> {
+        let rows: Vec<String> = sqlx::query_scalar("PRAGMA quick_check;")
+            .fetch_all(self.inner.readers())
             .await
             .map_err(|e| ApiError::database(format!("Database integrity check failed: {e}")))?;
-        if result != "ok" {
-            error!("PRAGMA quick_check failed: {}", result);
+        if rows.as_slice() != ["ok"] {
+            let detail = rows.join("; ");
+            error!("PRAGMA quick_check failed: {}", detail);
             return Err(ApiError::database(format!(
-                "Database integrity check failed: {}",
-                result
+                "Database integrity check failed: {detail}"
             )));
         }
 
@@ -370,9 +400,9 @@ impl Database {
     }
 
     pub async fn cleanup_expired_keygen_sessions(&self) -> Result<usize, ApiError> {
-        self.execute(|connection| {
+        self.execute(|connection, now| {
             Box::pin(async move {
-                let current_time = OffsetDateTime::now_utc().unix_timestamp();
+                let current_time = now.unix_timestamp();
 
                 let deleted_sessions = sqlx::query!(
                     "DELETE FROM keygen_sessions WHERE expires_at < $1",
@@ -396,9 +426,9 @@ impl Database {
         &self,
         retention_hours: u64,
     ) -> Result<usize, ApiError> {
-        self.execute(move |connection| {
+        self.execute(move |connection, now| {
             Box::pin(async move {
-                let current_time = OffsetDateTime::now_utc().unix_timestamp();
+                let current_time = now.unix_timestamp();
                 let cutoff_time = current_time - (retention_hours as i64 * 3600);
 
                 let deleted_sessions = sqlx::query!(
@@ -426,9 +456,9 @@ impl Database {
     }
 
     pub async fn cleanup_expired_signing_sessions(&self) -> Result<usize, ApiError> {
-        self.execute(|connection| {
+        self.execute(|connection, now| {
             Box::pin(async move {
-                let current_time = OffsetDateTime::now_utc().unix_timestamp();
+                let current_time = now.unix_timestamp();
 
                 let deleted_sessions = sqlx::query!(
                     "DELETE FROM signing_sessions WHERE expires_at < $1",
@@ -452,9 +482,9 @@ impl Database {
         &self,
         retention_hours: u64,
     ) -> Result<usize, ApiError> {
-        self.execute(move |connection| {
+        self.execute(move |connection, now| {
             Box::pin(async move {
-                let current_time = OffsetDateTime::now_utc().unix_timestamp();
+                let current_time = now.unix_timestamp();
                 let cutoff_time = current_time - (retention_hours as i64 * 3600);
 
                 let deleted_sessions = sqlx::query!(
@@ -489,7 +519,7 @@ impl Database {
             "SELECT COUNT(*) as count FROM signing_sessions WHERE keygen_session_id = $1",
             keygen_session_id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.inner.readers())
         .await?;
 
         Ok(count as usize)
@@ -503,7 +533,7 @@ impl Database {
             "SELECT max_signing_sessions FROM keygen_sessions WHERE keygen_session_id = $1",
             keygen_session_id
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         Ok(row.and_then(|r| r.max_signing_sessions.map(|s| s as u32)))
@@ -515,8 +545,8 @@ impl Database {
         coordinator_enclave_id: EnclaveId,
     ) -> Result<(), ApiError> {
         let request = request.clone();
-        self.execute(move |connection| Box::pin(async move {
-                let current_time = DbUtils::current_timestamp();
+        self.execute(move |connection, now| Box::pin(async move {
+                let current_time = now.unix_timestamp();
                 let expires_at = current_time + request.timeout_secs as i64;
 
                 let status = KeygenSessionStatus::Reserved(KeygenReserved {
@@ -584,14 +614,13 @@ impl Database {
         let session_id = session_id.clone();
         let request = request.clone();
 
-        self.execute(move |connection| Box::pin(async move {
-                let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+        self.execute(move |connection, now| Box::pin(async move {
                 // First get the existing reserved session
                 let existing_row = sqlx::query!(
                     "SELECT status, coordinator_enclave_id FROM keygen_sessions WHERE keygen_session_id = $1",
                     session_id
                 )
-                .fetch_optional(&mut *transaction)
+                .fetch_optional(&mut *connection)
                 .await?;
 
                 let existing_row = existing_row.ok_or_else(|| {
@@ -608,7 +637,8 @@ impl Database {
                     _ => return Err(ApiError::BadRequest("Session is not in reserved state".to_string())),
                 };
 
-                if reserved_session.expires_at <= DbUtils::current_timestamp() as u64 {
+                let current_time = now.unix_timestamp();
+                if reserved_session.expires_at <= unix_timestamp_u64(now)? {
                     return Err(ApiError::conflict("Keygen reservation has expired"));
                 }
                 request.verify_authorization(
@@ -654,7 +684,6 @@ impl Database {
                 })?;
 
                 let status_name = new_status.kind().to_string();
-                let current_time = DbUtils::current_timestamp();
                 let session_encrypted_data = request.encrypted_session_data.clone();
                 let enclave_encrypted_data: Option<String> = None;
                 let session_public_key = request.session_public_key.as_slice();
@@ -677,10 +706,9 @@ impl Database {
                     current_time,
                     session_id
                 )
-                .execute(&mut *transaction)
+                .execute(&mut *connection)
                 .await?;
 
-                transaction.commit().await?;
                 Ok(request.encrypted_session_secret.clone())
             }))
             .await
@@ -694,7 +722,7 @@ impl Database {
             "SELECT status FROM keygen_sessions WHERE keygen_session_id = $1",
             keygen_session_id
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         match row {
@@ -730,7 +758,7 @@ impl Database {
             "SELECT session_public_key FROM keygen_sessions WHERE keygen_session_id = $1",
             keygen_session_id
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         match row {
@@ -751,13 +779,12 @@ impl Database {
     ) -> Result<usize, ApiError> {
         let keygen_session_id = keygen_session_id.clone();
         let request = request.clone();
-        self.execute(move |connection| Box::pin(async move {
-                let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+        self.execute(move |connection, now| Box::pin(async move {
                 let status_json: String = sqlx::query_scalar(
                     "SELECT status FROM keygen_sessions WHERE keygen_session_id = ?",
                 )
                 .bind(&keygen_session_id)
-                .fetch_optional(&mut *transaction)
+                .fetch_optional(&mut *connection)
                 .await?
                 .ok_or_else(|| ApiError::not_found("Keygen session not found"))?;
                 let status: KeygenSessionStatus = serde_json::from_str(&status_json)?;
@@ -765,8 +792,8 @@ impl Database {
                     KeygenSessionStatus::CollectingParticipants(s) => s,
                     _ => return Err(ApiError::conflict("Keygen session is not collecting participants")),
                 };
-                let current_time = DbUtils::current_timestamp();
-                if collecting.expires_at <= current_time as u64 {
+                let current_time = now.unix_timestamp();
+                if collecting.expires_at <= unix_timestamp_u64(now)? {
                     return Err(ApiError::conflict("Keygen session has expired"));
                 }
                 if request.keygen_session_id != keygen_session_id
@@ -800,7 +827,7 @@ impl Database {
                 )
                 .bind(&keygen_session_id)
                 .bind(&request.user_id)
-                .fetch_optional(&mut *transaction)
+                .fetch_optional(&mut *connection)
                 .await?;
                 let encrypted_private_key = hex::decode(&enclave_encrypted_data)
                     .map_err(|e| ApiError::bad_request(format!("Invalid encrypted key: {e}")))?;
@@ -827,7 +854,7 @@ impl Database {
                     .bind(&keygen_session_id)
                     .bind(current_time)
                     .bind(current_time)
-                    .fetch_one(&mut *transaction)
+                    .fetch_one(&mut *connection)
                     .await?;
                     let inserted = sqlx::query(
                         "INSERT INTO keygen_participants (keygen_session_id, user_id, user_key_id, \
@@ -841,7 +868,7 @@ impl Database {
                     .bind(request.require_signing_approval)
                     .bind(&session_encrypted_data)
                     .bind(&registration_authorization)
-                    .execute(&mut *transaction)
+                    .execute(&mut *connection)
                     .await?;
                     if inserted.rows_affected() != 1 {
                         return Err(ApiError::conflict("Participant slot is already claimed"));
@@ -851,9 +878,8 @@ impl Database {
                     "SELECT COUNT(*) FROM keygen_participants WHERE keygen_session_id = ?",
                 )
                 .bind(&keygen_session_id)
-                .fetch_one(&mut *transaction)
+                .fetch_one(&mut *connection)
                 .await?;
-                transaction.commit().await?;
                 Ok(count as usize)
             }))
             .await
@@ -883,7 +909,7 @@ impl Database {
              ORDER BY kp.registered_at ASC"#,
             keygen_session_id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.inner.readers())
         .await?;
 
         Ok(participants)
@@ -913,7 +939,7 @@ impl Database {
             keygen_session_id,
             user_id
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         Ok(participant)
@@ -927,7 +953,7 @@ impl Database {
             "SELECT COUNT(*) as count FROM keygen_participants WHERE keygen_session_id = $1",
             keygen_session_id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.inner.readers())
         .await?;
 
         Ok(count as usize)
@@ -947,7 +973,7 @@ impl Database {
             user_id,
             keygen_session_id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.inner.readers())
         .await?;
 
         Ok(auth_pubkey)
@@ -958,36 +984,38 @@ impl Database {
         keygen_session_id: &SessionId,
         status: &KeygenSessionStatus,
     ) -> Result<(), ApiError> {
-        let keygen_session_id = keygen_session_id.clone();
-        let status = status.clone();
-        self.execute_waiting(move |connection| {
-            Box::pin(async move {
-                let status_json = serde_json::to_string(&status).map_err(|e| {
-                    ApiError::Serialization(format!("Failed to serialize keygen status: {e}"))
-                })?;
+        self.retry_while_open(|| {
+            let keygen_session_id = keygen_session_id.clone();
+            let status = status.clone();
+            self.execute(move |connection, now| {
+                Box::pin(async move {
+                    let status_json = serde_json::to_string(&status).map_err(|e| {
+                        ApiError::Serialization(format!("Failed to serialize keygen status: {e}"))
+                    })?;
 
-                let status_name = status.kind().to_string();
-                let current_time = DbUtils::current_timestamp();
+                    let status_name = status.kind().to_string();
+                    let current_time = now.unix_timestamp();
 
-                sqlx::query!(
-                    r#"UPDATE keygen_sessions
+                    sqlx::query!(
+                        r#"UPDATE keygen_sessions
                      SET status = $1, status_name = $2, updated_at = $3,
                          completed_at = CASE WHEN $4 = 'completed' THEN $5 ELSE completed_at END,
                          failed_at = CASE WHEN $6 = 'failed' THEN $7 ELSE failed_at END
                      WHERE keygen_session_id = $8"#,
-                    status_json,
-                    status_name,
-                    current_time,
-                    status_name,
-                    current_time,
-                    status_name,
-                    current_time,
-                    keygen_session_id
-                )
-                .execute(&mut *connection)
-                .await?;
+                        status_json,
+                        status_name,
+                        current_time,
+                        status_name,
+                        current_time,
+                        status_name,
+                        current_time,
+                        keygen_session_id
+                    )
+                    .execute(&mut *connection)
+                    .await?;
 
-                Ok(())
+                    Ok(())
+                })
             })
         })
         .await
@@ -998,15 +1026,14 @@ impl Database {
         request: &CreateSigningSessionRequest,
     ) -> Result<(), ApiError> {
         let request = request.clone();
-        self.execute(move |connection| Box::pin(async move {
-                let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+        self.execute(move |connection, now| Box::pin(async move {
                 // First get the keygen session status
                 let keygen_session_id = &request.keygen_session_id;
                 let keygen_row = sqlx::query!(
                     "SELECT status FROM keygen_sessions WHERE keygen_session_id = $1",
                     keygen_session_id
                 )
-                .fetch_optional(&mut *transaction)
+                .fetch_optional(&mut *connection)
                 .await?
                 .ok_or(ApiError::not_found("Keygen session not found"))?;
 
@@ -1060,7 +1087,7 @@ impl Database {
                      ORDER BY kp.registered_at ASC"#,
                     keygen_session_id
                 )
-                .fetch_all(&mut *transaction)
+                .fetch_all(&mut *connection)
                 .await?;
 
                 let expected_participants: Vec<UserId> = keygen_participants
@@ -1068,7 +1095,7 @@ impl Database {
                     .map(|p| p.user_id.clone())
                     .collect();
 
-                let current_time = DbUtils::current_timestamp();
+                let current_time = now.unix_timestamp();
                 let expires_at = current_time + request.timeout_secs as i64;
 
                 let participants_requiring_approval: Vec<UserId> = keygen_participants
@@ -1160,7 +1187,7 @@ impl Database {
                     session_encrypted,
                     enclave_encrypted
                 )
-                .execute(&mut *transaction)
+                .execute(&mut *connection)
                 .await?;
 
                 for participant in &keygen_participants {
@@ -1179,11 +1206,10 @@ impl Database {
                         current_time,
                         participant_session_encrypted
                     )
-                    .execute(&mut *transaction)
+                    .execute(&mut *connection)
                     .await?;
                 }
 
-                transaction.commit().await?;
                 Ok(())
             }))
             .await
@@ -1199,7 +1225,7 @@ impl Database {
             "SELECT status FROM signing_sessions WHERE signing_session_id = $1",
             signing_session_id
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await
         .map_err(|e| {
             tracing::error!(
@@ -1321,7 +1347,7 @@ impl Database {
             "SELECT COUNT(*) as count FROM signing_participants WHERE signing_session_id = $1",
             signing_session_id
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.inner.readers())
         .await?;
 
         Ok(count as usize)
@@ -1332,36 +1358,38 @@ impl Database {
         signing_session_id: &SessionId,
         status: &SigningSessionStatus,
     ) -> Result<(), ApiError> {
-        let signing_session_id = signing_session_id.clone();
-        let status = status.clone();
-        self.execute_waiting(move |connection| {
-            Box::pin(async move {
-                let status_json = serde_json::to_string(&status).map_err(|e| {
-                    ApiError::Serialization(format!("Failed to serialize signing status: {e}"))
-                })?;
+        self.retry_while_open(|| {
+            let signing_session_id = signing_session_id.clone();
+            let status = status.clone();
+            self.execute(move |connection, now| {
+                Box::pin(async move {
+                    let status_json = serde_json::to_string(&status).map_err(|e| {
+                        ApiError::Serialization(format!("Failed to serialize signing status: {e}"))
+                    })?;
 
-                let status_name = status.kind().to_string();
-                let current_time = DbUtils::current_timestamp();
+                    let status_name = status.kind().to_string();
+                    let current_time = now.unix_timestamp();
 
-                sqlx::query!(
-                    r#"UPDATE signing_sessions
+                    sqlx::query!(
+                        r#"UPDATE signing_sessions
                      SET status = $1, status_name = $2, updated_at = $3,
                          completed_at = CASE WHEN $4 = 'completed' THEN $5 ELSE completed_at END,
                          failed_at = CASE WHEN $6 = 'failed' THEN $7 ELSE failed_at END
                      WHERE signing_session_id = $8"#,
-                    status_json,
-                    status_name,
-                    current_time,
-                    status_name,
-                    current_time,
-                    status_name,
-                    current_time,
-                    signing_session_id
-                )
-                .execute(&mut *connection)
-                .await?;
+                        status_json,
+                        status_name,
+                        current_time,
+                        status_name,
+                        current_time,
+                        status_name,
+                        current_time,
+                        signing_session_id
+                    )
+                    .execute(&mut *connection)
+                    .await?;
 
-                Ok(())
+                    Ok(())
+                })
             })
         })
         .await
@@ -1375,7 +1403,7 @@ impl Database {
             r#"SELECT keygen_session_id as "keygen_session_id: SessionId" FROM signing_sessions WHERE signing_session_id = $1"#,
             signing_session_id
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         Ok(row)
@@ -1451,11 +1479,14 @@ impl Database {
 
         query_builder = query_builder.bind(batch_size as i32);
 
-        let records = query_builder.fetch_all(&self.pool).await.map_err(|e| {
-            ApiError::database(format!(
-                "Failed to fetch processable keygen sessions with cursor: {e}"
-            ))
-        })?;
+        let records = query_builder
+            .fetch_all(self.inner.readers())
+            .await
+            .map_err(|e| {
+                ApiError::database(format!(
+                    "Failed to fetch processable keygen sessions with cursor: {e}"
+                ))
+            })?;
 
         Ok(records)
     }
@@ -1523,12 +1554,15 @@ impl Database {
 
         query_builder = query_builder.bind(batch_size as i32);
 
-        let records = query_builder.fetch_all(&self.pool).await.map_err(|e| {
-            tracing::error!("Database query failed for signing sessions cursor: {}", e);
-            ApiError::database(format!(
-                "Failed to fetch processable signing sessions with cursor: {e}"
-            ))
-        })?;
+        let records = query_builder
+            .fetch_all(self.inner.readers())
+            .await
+            .map_err(|e| {
+                tracing::error!("Database query failed for signing sessions cursor: {}", e);
+                ApiError::database(format!(
+                    "Failed to fetch processable signing sessions with cursor: {e}"
+                ))
+            })?;
 
         tracing::debug!(
             "Found {} processable signing sessions (cursor: {:?}, batch_size: {})",
@@ -1564,7 +1598,7 @@ impl Database {
             "#,
             enclave_id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.inner.readers())
         .await?;
 
         let mut sessions = Vec::new();
@@ -1619,9 +1653,9 @@ impl Database {
         max_attempts: i64,
     ) -> Result<(), ApiError> {
         let session_id_bytes = session_id.uuid().as_bytes().to_vec();
-        self.execute(move |connection| {
+        self.execute(move |connection, now| {
             Box::pin(async move {
-                let now = DbUtils::current_timestamp();
+                let now = now.unix_timestamp();
 
                 // Increment the attempt counter; if we hit the threshold, also set
                 // restoration_failed_at so the session is excluded from future queries.
@@ -1669,7 +1703,7 @@ impl Database {
             "#,
             enclave_id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.inner.readers())
         .await?;
 
         let mut sessions = Vec::new();
@@ -1697,7 +1731,7 @@ impl Database {
         signing_session_id: &SessionId,
     ) -> Result<(), ApiError> {
         let signing_session_id = signing_session_id.clone();
-        self.execute(move |connection| Box::pin(async move {
+        self.execute(move |connection, now| Box::pin(async move {
                 // First get the current session to extract needed data
                 let row = sqlx::query!(
                     "SELECT status FROM signing_sessions WHERE signing_session_id = $1",
@@ -1794,7 +1828,7 @@ impl Database {
                     ApiError::Serialization(format!("Failed to serialize signing status: {e}"))
                 })?;
 
-                let current_time = DbUtils::current_timestamp();
+                let current_time = now.unix_timestamp();
 
                 sqlx::query!(
                     r#"UPDATE signing_sessions
@@ -1825,8 +1859,11 @@ impl Database {
         startup_time: Option<i64>,
         active_sessions: Option<i32>,
     ) -> Result<(), ApiError> {
-        self.execute_waiting(move |connection| Box::pin(async move {
-                let current_time = DbUtils::current_timestamp();
+        self.retry_while_open(|| {
+            let public_key = public_key.clone();
+            let attestation_document = attestation_document.clone();
+            self.execute(move |connection, now| Box::pin(async move {
+                let current_time = now.unix_timestamp();
                 let expires_at = current_time + cache_duration_secs;
                 let public_key_value = public_key.unwrap_or_else(|| "unavailable".to_string());
                 let enclave_id_i32 = enclave_id as i32;
@@ -1866,7 +1903,8 @@ impl Database {
 
                 Ok(())
             }))
-            .await
+        })
+        .await
     }
 
     pub async fn get_enclave_health(
@@ -1884,7 +1922,7 @@ impl Database {
              WHERE enclave_id = ?"#,
         )
         .bind(enclave_id as i32)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         Ok(row)
@@ -1901,16 +1939,16 @@ impl Database {
              FROM enclave_public_keys
              ORDER BY enclave_id"#,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.inner.readers())
         .await?;
 
         Ok(rows)
     }
 
     pub async fn invalidate_enclave_cache(&self, enclave_id: u32) -> Result<(), ApiError> {
-        self.execute(move |connection| {
+        self.execute(move |connection, now| {
             Box::pin(async move {
-                let current_time = DbUtils::current_timestamp();
+                let current_time = now.unix_timestamp();
                 let enclave_id_i32 = enclave_id as i32;
 
                 sqlx::query!(
@@ -1938,21 +1976,21 @@ impl Database {
         let signing_session_id = signing_session_id.clone();
         let user_id = user_id.clone();
         let approval = approval.clone();
-        self.execute(move |connection| Box::pin(async move {
-                let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
-                let current_time = DbUtils::current_timestamp();
+        self.execute(move |connection, now| Box::pin(async move {
+                let current_time = now.unix_timestamp();
+                let current_time_u64 = unix_timestamp_u64(now)?;
                 let status: String = sqlx::query_scalar(
                     "SELECT status FROM signing_sessions WHERE signing_session_id = ?",
                 )
                 .bind(&signing_session_id)
-                .fetch_optional(&mut *transaction)
+                .fetch_optional(&mut *connection)
                 .await?
                 .ok_or_else(|| ApiError::not_found("Signing session not found"))?;
                 let session = match serde_json::from_str::<SigningSessionStatus>(&status)? {
                     SigningSessionStatus::CollectingParticipants(s) => s,
                     _ => return Err(ApiError::conflict("Signing session is not accepting approvals")),
                 };
-                if session.expires_at <= current_time as u64 {
+                if session.expires_at <= current_time_u64 {
                     return Err(ApiError::conflict("Signing session has expired"));
                 }
                 if approval.user_id != user_id {
@@ -1965,7 +2003,7 @@ impl Database {
                     &session.keygen_session_id,
                     &signing_session_id,
                     &crate::session::signing::enclave_batch_items(&session.batch_items),
-                    current_time as u64,
+                    current_time_u64,
                 ).map_err(|e| ApiError::unauthorized(format!("Invalid batch approval: {e}")))?;
                 let proof = serde_json::to_string(&approval)?;
                 sqlx::query(
@@ -1978,9 +2016,8 @@ impl Database {
                 .bind(&user_id)
                 .bind(current_time)
                 .bind(&proof)
-                .execute(&mut *transaction)
+                .execute(&mut *connection)
                 .await?;
-                transaction.commit().await?;
                 Ok(())
             }))
             .await
@@ -1995,7 +2032,7 @@ impl Database {
              WHERE keygen_session_id = $1 AND require_signing_approval = true"#,
             keygen_session_id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.inner.readers())
         .await?;
 
         Ok(user_ids)
@@ -2009,7 +2046,7 @@ impl Database {
             "SELECT approval_proof FROM signing_approvals WHERE signing_session_id = ?",
         )
         .bind(signing_session_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.inner.readers())
         .await?;
         proofs
             .into_iter()
@@ -2024,15 +2061,16 @@ impl Database {
         encrypted_private_key: &[u8],
         kms_key_id: &str,
     ) -> Result<(), ApiError> {
-        let kms_encrypted_dek = kms_encrypted_dek.to_vec();
-        let encrypted_private_key = encrypted_private_key.to_vec();
-        let kms_key_id = kms_key_id.to_string();
-        self.execute_waiting(move |connection| {
-            Box::pin(async move {
-                let enclave_id: i64 = enclave_id.into();
+        self.retry_while_open(|| {
+            let kms_encrypted_dek = kms_encrypted_dek.to_vec();
+            let encrypted_private_key = encrypted_private_key.to_vec();
+            let kms_key_id = kms_key_id.to_string();
+            self.execute(move |connection, _| {
+                Box::pin(async move {
+                    let enclave_id: i64 = enclave_id.into();
 
-                sqlx::query!(
-                    r#"INSERT INTO enclave_master_keys (
+                    sqlx::query!(
+                        r#"INSERT INTO enclave_master_keys (
                         enclave_id, kms_encrypted_dek, encrypted_private_key, kms_key_id
                     ) VALUES ($1, $2, $3, $4)
                     ON CONFLICT(enclave_id) DO UPDATE SET
@@ -2040,15 +2078,16 @@ impl Database {
                         encrypted_private_key = excluded.encrypted_private_key,
                         kms_key_id = excluded.kms_key_id,
                         key_epoch = key_epoch + 1"#,
-                    enclave_id,
-                    kms_encrypted_dek,
-                    encrypted_private_key,
-                    kms_key_id
-                )
-                .execute(&mut *connection)
-                .await?;
+                        enclave_id,
+                        kms_encrypted_dek,
+                        encrypted_private_key,
+                        kms_key_id
+                    )
+                    .execute(&mut *connection)
+                    .await?;
 
-                Ok(())
+                    Ok(())
+                })
             })
         })
         .await
@@ -2065,7 +2104,7 @@ impl Database {
              WHERE enclave_id = ?"#,
         )
         .bind(i64::from(enclave_id))
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         Ok(row)
@@ -2084,13 +2123,12 @@ impl Database {
         let key_id = key_id.clone();
         let user_id = user_id.clone();
         let enclave_key_epoch_i64 = enclave_key_epoch as i64;
-        let now = DbUtils::current_timestamp();
         let auth_pubkey = auth_pubkey.to_vec();
 
-        self.execute(move |connection| Box::pin(async move {
-                let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+        self.execute(move |connection, now| Box::pin(async move {
+                let now = now.unix_timestamp();
                 let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_keys WHERE key_id = ? UNION ALL SELECT 1 FROM pending_key_imports WHERE key_id = ? UNION ALL SELECT 1 FROM pending_key_stores WHERE key_id = ?)")
-                    .bind(&key_id).bind(&key_id).bind(&key_id).fetch_one(&mut *tx).await?;
+                    .bind(&key_id).bind(&key_id).bind(&key_id).fetch_one(&mut *connection).await?;
                 if exists {
                     return Err(ApiError::conflict("Key ID is already claimed"));
                 }
@@ -2101,12 +2139,11 @@ impl Database {
                 )
                 .bind(key_id).bind(user_id).bind(enclave_id).bind(enclave_key_epoch_i64)
                 .bind(now).bind(expires_at).bind(auth_pubkey)
-                .execute(&mut *tx)
+                .execute(&mut *connection)
                 .await?;
                 if inserted.rows_affected() != 1 {
                     return Err(ApiError::conflict("Key ID is already reserved"));
                 }
-                tx.commit().await?;
                 Ok(())
             }))
             .await
@@ -2124,7 +2161,7 @@ impl Database {
         )
         .bind(key_id)
         .bind(DbUtils::current_timestamp())
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         Ok(row)
@@ -2133,7 +2170,7 @@ impl Database {
     /// Delete a reserved key slot (after successful import or expiry cleanup)
     pub async fn delete_reserved_key_slot(&self, key_id: &KeyId) -> Result<(), ApiError> {
         let key_id = key_id.clone();
-        self.execute(move |connection| {
+        self.execute(move |connection, _| {
             Box::pin(async move {
                 sqlx::query!(
                     r#"DELETE FROM reserved_key_slots WHERE key_id = $1"#,
@@ -2157,10 +2194,10 @@ impl Database {
         let encrypted_private_key = params.encrypted_private_key.to_vec();
         let auth_pubkey = params.auth_pubkey.to_vec();
         let origin_keygen_session_id = params.origin_keygen_session_id.cloned();
-        let now = DbUtils::current_timestamp();
 
-        self.execute(move |connection| {
+        self.execute(move |connection, now| {
             Box::pin(async move {
+                let now = now.unix_timestamp();
                 let result = sqlx::query!(
                     r#"INSERT INTO user_keys (
                         user_id, key_id, enclave_id, enclave_key_epoch,
@@ -2199,7 +2236,7 @@ impl Database {
              WHERE key_id = ?"#,
         )
         .bind(key_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         Ok(row)
@@ -2220,7 +2257,7 @@ impl Database {
         )
         .bind(user_id)
         .bind(key_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         Ok(row)
@@ -2237,7 +2274,7 @@ impl Database {
              ORDER BY created_at DESC"#,
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.inner.readers())
         .await?;
 
         Ok(rows)
@@ -2252,33 +2289,30 @@ impl Database {
         let user_id = user_id.clone();
         let key_id = key_id.clone();
 
-        self.execute(move |connection| {
+        self.execute(move |connection, _| {
             Box::pin(async move {
-                let mut tx = connection.begin().await?;
-
                 // First get the user_key id to delete associated signing sessions
                 let user_key_row: Option<(i64,)> = sqlx::query_as(
                     r#"SELECT id FROM user_keys WHERE user_id = $1 AND key_id = $2"#,
                 )
                 .bind(&user_id)
                 .bind(&key_id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut *connection)
                 .await?;
 
                 if let Some((user_key_id,)) = user_key_row {
                     // Delete associated single signing sessions first
                     sqlx::query(r#"DELETE FROM single_signing_sessions WHERE user_key_id = $1"#)
                         .bind(user_key_id)
-                        .execute(&mut *tx)
+                        .execute(&mut *connection)
                         .await?;
 
                     // Now delete the user key
                     let result = sqlx::query(r#"DELETE FROM user_keys WHERE id = $1"#)
                         .bind(user_key_id)
-                        .execute(&mut *tx)
+                        .execute(&mut *connection)
                         .await?;
 
-                    tx.commit().await?;
                     Ok(result.rows_affected() > 0)
                 } else {
                     Ok(false)
@@ -2305,7 +2339,7 @@ impl Database {
                )"#,
         )
         .bind(enclave_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.inner.readers())
         .await?;
 
         Ok(rows)
@@ -2324,10 +2358,10 @@ impl Database {
         let approval_signature = params.approval_signature.to_vec();
         let approval_timestamp = params.approval_timestamp;
         let expires_at = params.expires_at;
-        let now = DbUtils::current_timestamp();
 
-        self.execute(move |connection| {
+        self.execute(move |connection, now| {
             Box::pin(async move {
+                let now = now.unix_timestamp();
                 sqlx::query!(
                     r#"INSERT INTO single_signing_sessions (
                         signing_session_id, user_key_id, status_name,
@@ -2374,7 +2408,7 @@ impl Database {
              WHERE ss.signing_session_id = ?"#,
         )
         .bind(signing_session_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         Ok(row)
@@ -2387,35 +2421,36 @@ impl Database {
         encrypted_signature: Option<&str>,
         error_message: Option<&str>,
     ) -> Result<(), ApiError> {
-        let signing_session_id = signing_session_id.clone();
-        let encrypted_signature = encrypted_signature.map(|s| s.to_string());
-        let error_message = error_message.map(|s| s.to_string());
-        let now = DbUtils::current_timestamp();
-
         let status = if encrypted_signature.is_some() {
             "completed"
         } else {
             "failed"
         };
 
-        self.execute_waiting(move |connection| {
-            Box::pin(async move {
-                sqlx::query!(
-                    r#"UPDATE single_signing_sessions
+        self.retry_while_open(|| {
+            let signing_session_id = signing_session_id.clone();
+            let encrypted_signature = encrypted_signature.map(|s| s.to_string());
+            let error_message = error_message.map(|s| s.to_string());
+            self.execute(move |connection, now| {
+                Box::pin(async move {
+                    let now = now.unix_timestamp();
+                    sqlx::query!(
+                        r#"UPDATE single_signing_sessions
                      SET status_name = $1, encrypted_signature = $2, error_message = $3,
                          completed_at = $4, updated_at = $5
                      WHERE signing_session_id = $6"#,
-                    status,
-                    encrypted_signature,
-                    error_message,
-                    now,
-                    now,
-                    signing_session_id
-                )
-                .execute(&mut *connection)
-                .await?;
+                        status,
+                        encrypted_signature,
+                        error_message,
+                        now,
+                        now,
+                        signing_session_id
+                    )
+                    .execute(&mut *connection)
+                    .await?;
 
-                Ok(())
+                    Ok(())
+                })
             })
         })
         .await
@@ -2445,7 +2480,7 @@ impl Database {
         )
         .bind(now)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.inner.readers())
         .await?;
 
         Ok(rows)
@@ -2457,10 +2492,10 @@ impl Database {
         signing_session_id: &SessionId,
     ) -> Result<(), ApiError> {
         let signing_session_id = signing_session_id.clone();
-        let now = DbUtils::current_timestamp();
 
-        self.execute(move |connection| {
+        self.execute(move |connection, now| {
             Box::pin(async move {
+                let now = now.unix_timestamp();
                 sqlx::query!(
                     r#"UPDATE single_signing_sessions
                      SET status_name = 'processing', processing_started_at = $1,
@@ -2492,11 +2527,10 @@ impl Database {
         let key_id = key_id.clone();
         let encrypted_private_key = encrypted_private_key.to_vec();
         let auth_pubkey = auth_pubkey.to_vec();
-        let now = DbUtils::current_timestamp();
 
-        self.execute(move |connection| {
+        self.execute(move |connection, now| {
             Box::pin(async move {
-                let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+                let now = now.unix_timestamp();
 
                 // SELECT + INSERT in one statement using CTE
                 let result = sqlx::query(
@@ -2520,7 +2554,7 @@ impl Database {
                 .bind(now)
                 .bind(now)
                 .bind(expires_at)
-                .execute(&mut *tx)
+                .execute(&mut *connection)
                 .await?;
 
                 if result.rows_affected() == 0 {
@@ -2533,10 +2567,9 @@ impl Database {
                 // DELETE from source
                 sqlx::query(r#"DELETE FROM reserved_key_slots WHERE key_id = $1"#)
                     .bind(&key_id)
-                    .execute(&mut *tx)
+                    .execute(&mut *connection)
                     .await?;
 
-                tx.commit().await?;
                 Ok(())
             })
         })
@@ -2554,11 +2587,11 @@ impl Database {
         let encrypted_private_key = params.encrypted_private_key.to_vec();
         let auth_pubkey = params.auth_pubkey.to_vec();
         let expires_at = params.expires_at;
-        let now = DbUtils::current_timestamp();
         let enclave_key_epoch_i64 = params.enclave_key_epoch as i64;
 
-        self.execute(move |connection| {
+        self.execute(move |connection, now| {
             Box::pin(async move {
+                let now = now.unix_timestamp();
                 sqlx::query!(
                     r#"INSERT INTO pending_key_imports (
                         key_id, user_id, enclave_id, enclave_key_epoch,
@@ -2593,7 +2626,7 @@ impl Database {
             r#"SELECT * FROM pending_key_imports WHERE key_id = ?"#,
         )
         .bind(key_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         Ok(row)
@@ -2615,7 +2648,7 @@ impl Database {
         )
         .bind(now)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.inner.readers())
         .await?;
 
         Ok(rows)
@@ -2624,10 +2657,10 @@ impl Database {
     /// Mark pending key import as processing
     pub async fn mark_pending_key_import_processing(&self, key_id: &KeyId) -> Result<(), ApiError> {
         let key_id = key_id.clone();
-        let now = DbUtils::current_timestamp();
 
-        self.execute(move |connection| {
+        self.execute(move |connection, now| {
             Box::pin(async move {
+                let now = now.unix_timestamp();
                 sqlx::query!(
                     r#"UPDATE pending_key_imports
                      SET status_name = 'processing', processing_started_at = ?,
@@ -2650,16 +2683,15 @@ impl Database {
     /// Complete pending key import - atomically move to user_keys table
     /// Uses CTE for SELECT+INSERT, then DELETE, in a transaction
     pub async fn complete_pending_key_import(&self, key_id: &KeyId) -> Result<(), ApiError> {
-        let key_id = key_id.clone();
-        let now = DbUtils::current_timestamp();
+        self.retry_while_open(|| {
+            let key_id = key_id.clone();
+            self.execute(move |connection, now| {
+                Box::pin(async move {
+                    let now = now.unix_timestamp();
 
-        self.execute_waiting(move |connection| {
-            Box::pin(async move {
-                let mut tx = connection.begin().await?;
-
-                // SELECT + INSERT in one statement using CTE
-                let result = sqlx::query(
-                    r#"WITH source AS (
+                    // SELECT + INSERT in one statement using CTE
+                    let result = sqlx::query(
+                        r#"WITH source AS (
                         SELECT user_id, key_id, enclave_id, enclave_key_epoch,
                                encrypted_private_key, auth_pubkey
                         FROM pending_key_imports
@@ -2673,28 +2705,28 @@ impl Database {
                     SELECT user_id, key_id, enclave_id, enclave_key_epoch,
                            encrypted_private_key, auth_pubkey, NULL, $2, $3
                     FROM source"#,
-                )
-                .bind(&key_id)
-                .bind(now)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-
-                if result.rows_affected() == 0 {
-                    return Err(ApiError::NotFound(format!(
-                        "Pending key import {} not found",
-                        key_id
-                    )));
-                }
-
-                // DELETE from source
-                sqlx::query(r#"DELETE FROM pending_key_imports WHERE key_id = $1"#)
+                    )
                     .bind(&key_id)
-                    .execute(&mut *tx)
+                    .bind(now)
+                    .bind(now)
+                    .execute(&mut *connection)
                     .await?;
 
-                tx.commit().await?;
-                Ok(())
+                    if result.rows_affected() == 0 {
+                        return Err(ApiError::NotFound(format!(
+                            "Pending key import {} not found",
+                            key_id
+                        )));
+                    }
+
+                    // DELETE from source
+                    sqlx::query(r#"DELETE FROM pending_key_imports WHERE key_id = $1"#)
+                        .bind(&key_id)
+                        .execute(&mut *connection)
+                        .await?;
+
+                    Ok(())
+                })
             })
         })
         .await
@@ -2706,24 +2738,25 @@ impl Database {
         key_id: &KeyId,
         error_message: &str,
     ) -> Result<(), ApiError> {
-        let key_id = key_id.clone();
-        let error_message = error_message.to_string();
-        let now = DbUtils::current_timestamp();
-
-        self.execute_waiting(move |connection| {
-            Box::pin(async move {
-                sqlx::query!(
-                    r#"UPDATE pending_key_imports
+        self.retry_while_open(|| {
+            let key_id = key_id.clone();
+            let error_message = error_message.to_string();
+            self.execute(move |connection, now| {
+                Box::pin(async move {
+                    let now = now.unix_timestamp();
+                    sqlx::query!(
+                        r#"UPDATE pending_key_imports
                      SET status_name = 'failed', error_message = ?, updated_at = ?
                      WHERE key_id = ?"#,
-                    error_message,
-                    now,
-                    key_id
-                )
-                .execute(&mut *connection)
-                .await?;
+                        error_message,
+                        now,
+                        key_id
+                    )
+                    .execute(&mut *connection)
+                    .await?;
 
-                Ok(())
+                    Ok(())
+                })
             })
         })
         .await
@@ -2742,14 +2775,13 @@ impl Database {
         let key_id = key_id.clone();
         let user_id = user_id.clone();
         let keygen_session_id = keygen_session_id.clone();
-        let now = DbUtils::current_timestamp();
         let authorization = authorization.to_owned();
 
-        self.execute(move |connection| Box::pin(async move {
-                let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+        self.execute(move |connection, now| Box::pin(async move {
+                let now = now.unix_timestamp();
                 let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_keys WHERE key_id = ? UNION ALL SELECT 1 FROM reserved_key_slots WHERE key_id = ? UNION ALL SELECT 1 FROM pending_key_imports WHERE key_id = ? UNION ALL SELECT 1 FROM pending_key_stores WHERE key_id = ?)")
                     .bind(&key_id).bind(&key_id).bind(&key_id).bind(&key_id)
-                    .fetch_one(&mut *tx).await?;
+                    .fetch_one(&mut *connection).await?;
                 if exists {
                     return Err(ApiError::conflict("Destination key ID is already claimed"));
                 }
@@ -2761,9 +2793,8 @@ impl Database {
                 )
                 .bind(key_id).bind(user_id).bind(keygen_session_id).bind(enclave_id)
                 .bind(now).bind(now).bind(expires_at).bind(authorization)
-                .execute(&mut *tx)
+                .execute(&mut *connection)
                 .await?;
-                tx.commit().await?;
                 Ok(())
             }))
             .await
@@ -2778,7 +2809,7 @@ impl Database {
             r#"SELECT * FROM pending_key_stores WHERE key_id = ?"#,
         )
         .bind(key_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         Ok(row)
@@ -2800,7 +2831,7 @@ impl Database {
         )
         .bind(now)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(self.inner.readers())
         .await?;
 
         Ok(rows)
@@ -2809,10 +2840,10 @@ impl Database {
     /// Mark pending key store as processing
     pub async fn mark_pending_key_store_processing(&self, key_id: &KeyId) -> Result<(), ApiError> {
         let key_id = key_id.clone();
-        let now = DbUtils::current_timestamp();
 
-        self.execute(move |connection| {
+        self.execute(move |connection, now| {
             Box::pin(async move {
+                let now = now.unix_timestamp();
                 sqlx::query!(
                     r#"UPDATE pending_key_stores
                      SET status_name = 'processing', processing_started_at = ?,
@@ -2841,19 +2872,19 @@ impl Database {
         auth_pubkey: &[u8],
         enclave_key_epoch: u64,
     ) -> Result<(), ApiError> {
-        let key_id = key_id.clone();
-        let encrypted_private_key = encrypted_private_key.to_vec();
-        let auth_pubkey = auth_pubkey.to_vec();
-        let now = DbUtils::current_timestamp();
         let enclave_key_epoch_i64 = enclave_key_epoch as i64;
 
-        self.execute_waiting(move |connection| {
-            Box::pin(async move {
-                let mut tx = connection.begin().await?;
+        self.retry_while_open(|| {
+            let key_id = key_id.clone();
+            let encrypted_private_key = encrypted_private_key.to_vec();
+            let auth_pubkey = auth_pubkey.to_vec();
+            self.execute(move |connection, now| {
+                Box::pin(async move {
+                    let now = now.unix_timestamp();
 
-                // SELECT + INSERT in one statement using CTE
-                let result = sqlx::query(
-                    r#"WITH source AS (
+                    // SELECT + INSERT in one statement using CTE
+                    let result = sqlx::query(
+                        r#"WITH source AS (
                         SELECT user_id, key_id, enclave_id, keygen_session_id
                         FROM pending_key_stores
                         WHERE key_id = $1
@@ -2866,31 +2897,31 @@ impl Database {
                     SELECT user_id, key_id, enclave_id, $2,
                            $3, $4, keygen_session_id, $5, $6
                     FROM source"#,
-                )
-                .bind(&key_id)
-                .bind(enclave_key_epoch_i64)
-                .bind(&encrypted_private_key)
-                .bind(&auth_pubkey)
-                .bind(now)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-
-                if result.rows_affected() == 0 {
-                    return Err(ApiError::NotFound(format!(
-                        "Pending key store {} not found",
-                        key_id
-                    )));
-                }
-
-                // DELETE from source
-                sqlx::query(r#"DELETE FROM pending_key_stores WHERE key_id = $1"#)
+                    )
                     .bind(&key_id)
-                    .execute(&mut *tx)
+                    .bind(enclave_key_epoch_i64)
+                    .bind(&encrypted_private_key)
+                    .bind(&auth_pubkey)
+                    .bind(now)
+                    .bind(now)
+                    .execute(&mut *connection)
                     .await?;
 
-                tx.commit().await?;
-                Ok(())
+                    if result.rows_affected() == 0 {
+                        return Err(ApiError::NotFound(format!(
+                            "Pending key store {} not found",
+                            key_id
+                        )));
+                    }
+
+                    // DELETE from source
+                    sqlx::query(r#"DELETE FROM pending_key_stores WHERE key_id = $1"#)
+                        .bind(&key_id)
+                        .execute(&mut *connection)
+                        .await?;
+
+                    Ok(())
+                })
             })
         })
         .await
@@ -2902,24 +2933,25 @@ impl Database {
         key_id: &KeyId,
         error_message: &str,
     ) -> Result<(), ApiError> {
-        let key_id = key_id.clone();
-        let error_message = error_message.to_string();
-        let now = DbUtils::current_timestamp();
-
-        self.execute_waiting(move |connection| {
-            Box::pin(async move {
-                sqlx::query!(
-                    r#"UPDATE pending_key_stores
+        self.retry_while_open(|| {
+            let key_id = key_id.clone();
+            let error_message = error_message.to_string();
+            self.execute(move |connection, now| {
+                Box::pin(async move {
+                    let now = now.unix_timestamp();
+                    sqlx::query!(
+                        r#"UPDATE pending_key_stores
                      SET status_name = 'failed', error_message = ?, updated_at = ?
                      WHERE key_id = ?"#,
-                    error_message,
-                    now,
-                    key_id
-                )
-                .execute(&mut *connection)
-                .await?;
+                        error_message,
+                        now,
+                        key_id
+                    )
+                    .execute(&mut *connection)
+                    .await?;
 
-                Ok(())
+                    Ok(())
+                })
             })
         })
         .await
@@ -2966,7 +2998,7 @@ impl Database {
         .bind(key_id)
         .bind(user_id)
         .bind(key_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.inner.readers())
         .await?;
 
         Ok(row)
@@ -2985,7 +3017,7 @@ impl Database {
         );
 
         let rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(query))
-            .fetch_all(&self.pool)
+            .fetch_all(self.inner.readers())
             .await?;
 
         let mut sessions = Vec::with_capacity(rows.len());
@@ -3031,7 +3063,7 @@ impl Database {
         );
 
         let rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(query))
-            .fetch_all(&self.pool)
+            .fetch_all(self.inner.readers())
             .await?;
 
         let mut sessions = Vec::with_capacity(rows.len());
@@ -3210,6 +3242,7 @@ pub struct KeyOperationStatus {
 mod tests {
     use super::*;
     use crate::config::DatabaseConfig;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::TempDir;
 
     async fn create_test_db() -> (Database, TempDir) {
@@ -3221,7 +3254,7 @@ mod tests {
             max_connections: 5,
             connection_timeout_secs: 5,
             idle_timeout_secs: Some(60),
-            enable_wal_mode: Some(false),
+            enable_wal_mode: Some(true),
         };
 
         let db = Database::new(&config)
@@ -3236,6 +3269,9 @@ mod tests {
         db.health_check()
             .await
             .expect("Database health check should pass");
+        db.integrity_check()
+            .await
+            .expect("Database integrity check should pass");
     }
 
     #[tokio::test]
@@ -3259,7 +3295,7 @@ mod tests {
         let user_id = UserId::new_v7();
         let session_id = SessionId::new_v7();
         let seed_session_id = session_id.clone();
-        db.execute(move |connection| Box::pin(async move {
+        db.execute(move |connection, _| Box::pin(async move {
             sqlx::query("INSERT INTO enclave_public_keys (enclave_id, cached_at, expires_at, public_key) VALUES (1, 0, 1, '')")
                 .execute(&mut *connection).await?;
             sqlx::query("INSERT INTO keygen_sessions (keygen_session_id, status_name, created_at, expires_at, expected_participants, status) VALUES (?, 'completed', 0, 1, '[]', '{}')")
@@ -3289,7 +3325,7 @@ mod tests {
                 .unwrap();
             if key_id == &registration_key_id {
                 let (session_id, user_id) = (session_id.clone(), user_id.clone());
-                db.execute(move |connection| Box::pin(async move {
+                db.execute(move |connection, _| Box::pin(async move {
                     sqlx::query("INSERT INTO keygen_participants (keygen_session_id, user_id, user_key_id, registered_at) VALUES (?, ?, ?, 0)")
                         .bind(&session_id).bind(&user_id).bind(row_id)
                         .execute(connection).await?;
@@ -3308,7 +3344,7 @@ mod tests {
     #[tokio::test]
     async fn reserved_key_ownership_is_immutable_and_import_rechecks_ownership_and_expiry() {
         let (db, _directory) = create_test_db().await;
-        db.execute(|connection| Box::pin(async move {
+        db.execute(|connection, _| Box::pin(async move {
             sqlx::query("INSERT INTO enclave_public_keys (enclave_id, cached_at, expires_at, public_key) VALUES (1, 0, 1, '')")
                 .execute(connection).await?;
             Ok(())
@@ -3356,7 +3392,7 @@ mod tests {
     #[tokio::test]
     async fn keygen_persistence_cannot_claim_an_existing_destination() {
         let (db, _directory) = create_test_db().await;
-        db.execute(|connection| Box::pin(async move {
+        db.execute(|connection, _| Box::pin(async move {
             sqlx::query("INSERT INTO enclave_public_keys (enclave_id, cached_at, expires_at, public_key) VALUES (1, 0, 1, '')")
                 .execute(connection).await?;
             Ok(())
@@ -3390,7 +3426,7 @@ mod tests {
         let user_id = UserId::new_v7();
         let session_id = SessionId::new_v7();
         let seed_session_id = session_id.clone();
-        db.execute(move |connection| Box::pin(async move {
+        db.execute(move |connection, _| Box::pin(async move {
             sqlx::query("INSERT INTO enclave_public_keys (enclave_id, cached_at, expires_at, public_key) VALUES (1, 0, 1, '')")
                 .execute(&mut *connection).await?;
             sqlx::query("INSERT INTO keygen_sessions (keygen_session_id, status_name, created_at, expires_at, expected_participants, status) VALUES (?, 'completed', 0, 1, '[]', '{}')")
@@ -3410,7 +3446,7 @@ mod tests {
             .await
             .unwrap();
         let (seed_session_id, seed_user_id) = (session_id.clone(), user_id.clone());
-        db.execute(move |connection| Box::pin(async move {
+        db.execute(move |connection, _| Box::pin(async move {
             sqlx::query("INSERT INTO keygen_participants (keygen_session_id, user_id, user_key_id, registered_at) VALUES (?, ?, ?, 0)")
                 .bind(&seed_session_id).bind(&seed_user_id).bind(registration)
                 .execute(connection).await?;
@@ -3613,7 +3649,7 @@ mod tests {
     async fn bundled_sqlite_has_the_wal_reset_fix() {
         let (db, _directory) = create_test_db().await;
         let version: String = sqlx::query_scalar("SELECT sqlite_version()")
-            .fetch_one(&db.pool)
+            .fetch_one(db.inner.readers())
             .await
             .unwrap();
         let parts: Vec<u32> = version

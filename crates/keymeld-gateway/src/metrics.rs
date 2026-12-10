@@ -1,6 +1,7 @@
 use prometheus::{
-    proto::MetricFamily, register_counter_vec, register_gauge_vec, register_histogram_vec,
-    CounterVec, GaugeVec, HistogramVec,
+    proto::MetricFamily, register_counter_vec, register_gauge_vec, register_histogram,
+    register_histogram_vec, register_int_counter_vec, register_int_gauge, CounterVec, GaugeVec,
+    Histogram, HistogramVec, IntCounterVec, IntGauge,
 };
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
@@ -135,10 +136,45 @@ lazy_static::lazy_static! {
         "Total number of MuSig2 operations",
         &["operation", "success"]
     ).unwrap();
+
+    static ref DB_WRITES_ACTIVE: IntGauge = register_int_gauge!(
+        "keymeld_db_writes_active",
+        "Queued and executing SQLite writes"
+    ).unwrap();
+
+    static ref DB_WRITES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "keymeld_db_writes_total",
+        "SQLite write outcomes: committed, rolled_back, failed, rejected, or reply_lost",
+        &["outcome"]
+    ).unwrap();
+
+    static ref DB_WRITE_DURATION: Histogram = register_histogram!(
+        "keymeld_db_write_seconds",
+        "Admission to completion for executed SQLite writes, including queue wait",
+        vec![0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0]
+    ).unwrap();
 }
 
 #[derive(Clone, Debug)]
 pub struct Metrics;
+
+impl sole_writer::WriterObserver for Metrics {
+    fn on_admitted(&self) {
+        DB_WRITES_ACTIVE.inc();
+    }
+
+    fn on_active_done(&self) {
+        DB_WRITES_ACTIVE.dec();
+    }
+
+    fn on_outcome(&self, outcome: sole_writer::WriteOutcome) {
+        DB_WRITES_TOTAL.with_label_values(&[outcome.as_str()]).inc();
+    }
+
+    fn on_duration(&self, elapsed: Duration) {
+        DB_WRITE_DURATION.observe(elapsed.as_secs_f64());
+    }
+}
 
 pub fn observe_confidential_relay(id: u32, response: bool) {
     CONFIDENTIAL_RELAY
@@ -402,6 +438,16 @@ pub fn observe_public_enclave(id: u32, value: &crate::enclave::observability::Pu
 }
 
 #[cfg(test)]
+pub(crate) fn db_write_outcome_count(outcome: sole_writer::WriteOutcome) -> u64 {
+    DB_WRITES_TOTAL.with_label_values(&[outcome.as_str()]).get()
+}
+
+#[cfg(test)]
+pub(crate) fn db_write_duration_count() -> u64 {
+    DB_WRITE_DURATION.get_sample_count()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -412,5 +458,26 @@ mod tests {
         observe_error_line(kind);
         observe_error_line(kind);
         assert_eq!(ERRORS.with_label_values(&[kind]).get(), before + 2.0);
+    }
+
+    #[test]
+    fn sole_writer_observer_records_write_metrics() {
+        use sole_writer::{WriteOutcome, WriterObserver};
+
+        let metrics = Metrics;
+        let committed_before = db_write_outcome_count(WriteOutcome::Committed);
+        let rejected_before = db_write_outcome_count(WriteOutcome::Rejected);
+        let duration_count_before = db_write_duration_count();
+
+        metrics.on_admitted();
+        metrics.on_outcome(WriteOutcome::Committed);
+        metrics.on_duration(Duration::from_millis(12));
+        metrics.on_active_done();
+        metrics.on_outcome(WriteOutcome::Rejected);
+
+        assert!(DB_WRITES_ACTIVE.get() >= 0);
+        assert!(db_write_outcome_count(WriteOutcome::Committed) > committed_before);
+        assert!(db_write_outcome_count(WriteOutcome::Rejected) > rejected_before);
+        assert!(db_write_duration_count() > duration_count_before);
     }
 }

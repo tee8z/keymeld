@@ -862,7 +862,11 @@ impl Coordinator {
                     }
                 }
                 _ = heartbeat_interval.tick() => {
-                    info!("Coordinator heartbeat - task alive, DB pool healthy");
+                    if let Err(e) = self.db.integrity_check().await {
+                        error!("Periodic database integrity check failed: {}", e);
+                    } else {
+                        info!("Coordinator heartbeat - task alive, DB pool healthy");
+                    }
                     self.log_coordinator_stats().await;
                 }
                 _ = cleanup_interval.tick() => {
@@ -2012,7 +2016,7 @@ mod tests {
         pool: sqlx::SqlitePool,
         receiver: Option<mpsc::Receiver<DbWriteRequest>>,
         database_task: Option<JoinHandle<anyhow::Result<()>>>,
-        database_shutdown: Option<Sender<()>>,
+        database_shutdown: Option<tokio_util::sync::CancellationToken>,
         record: ProcessableSessionRecord,
         _directory: tempfile::TempDir,
     }
@@ -2027,8 +2031,8 @@ mod tests {
             })
             .await
             .unwrap();
-            let (shutdown, requested) = tokio::sync::oneshot::channel();
-            let database_task = tokio::spawn(writer.run(requested));
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let database_task = tokio::spawn(writer.run(shutdown.clone()));
             let db = Arc::new(db);
             let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
                 .await
@@ -2100,7 +2104,7 @@ mod tests {
 
         async fn close(mut self) {
             self.pool.close().await;
-            self.database_shutdown.take().unwrap().send(()).unwrap();
+            self.database_shutdown.take().unwrap().cancel();
             tokio::time::timeout(Duration::from_secs(5), self.database_task.take().unwrap())
                 .await
                 .unwrap()

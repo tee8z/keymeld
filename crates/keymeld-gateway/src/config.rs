@@ -140,8 +140,13 @@ pub struct DatabaseConfig {
     pub path: String,
     /// Read-only pool size; mutations use one separately owned connection.
     pub max_connections: u32,
+    /// Timeout bound for queued writes and waiting-write retries.
     pub connection_timeout_secs: u64,
+    /// Retained for configuration backwards compatibility; `sole-writer` manages
+    /// read-only pool connection lifetimes directly.
     pub idle_timeout_secs: Option<u64>,
+    /// Retained for configuration backwards compatibility; `sole-writer` always
+    /// opens SQLite in WAL mode.
     pub enable_wal_mode: Option<bool>,
 }
 
@@ -589,6 +594,18 @@ impl Config {
         if self.database.path.is_empty() {
             anyhow::bail!("Database path cannot be empty");
         }
+        if self.database.max_connections == 0 {
+            anyhow::bail!("Database read pool size must be positive");
+        }
+        if self.database.connection_timeout_secs == 0
+            || std::time::Instant::now()
+                .checked_add(Duration::from_secs(self.database.connection_timeout_secs))
+                .is_none()
+        {
+            anyhow::bail!(
+                "Database connection timeout must be positive and fit the monotonic clock"
+            );
+        }
 
         if self.enclaves.enclaves.is_empty() {
             anyhow::bail!("Must have at least one user enclave");
@@ -934,6 +951,16 @@ require_tls = false
         config.server.port = 0;
         assert!(config.validate().is_err());
         config.server.port = 8090;
+
+        config.database.max_connections = 0;
+        assert!(config.validate().is_err());
+        config.database.max_connections = 5;
+
+        config.database.connection_timeout_secs = 0;
+        assert!(config.validate().is_err());
+        config.database.connection_timeout_secs = u64::MAX;
+        assert!(config.validate().is_err());
+        config.database.connection_timeout_secs = 30;
 
         assert!(config.validate().is_ok());
     }
