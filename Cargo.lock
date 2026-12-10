@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "keymeld-core"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "keymeld-enclave"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2693,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "keymeld-examples"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "bdk_bitcoind_rpc",
@@ -2720,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "keymeld-gateway"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2767,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "keymeld-sdk"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "dlctix",
  "flate2",
@@ -4331,9 +4331,9 @@ dependencies = [
 
 [[package]]
 name = "sole-writer"
-version = "0.2.2"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e9fbe7dd42d5912e9415e656bc28c8f85f56d0409d7906d6c45542de2581906"
+checksum = "e706d755269a7ab1c9979c5f1dc4b003a410238aba3dff51a853344f2b05df65"
 dependencies = [
  "anyhow",
  "futures",
@@ -4348,9 +4348,9 @@ dependencies = [
 
 [[package]]
 name = "sole-writer-macros"
-version = "0.2.2"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c29f97fc756a1fd9d529bee6ee0f927aa85b70f00f66b219a23ef96e320f14c8"
+checksum = "3f9ca352e486af9f71ee2b9472df6e30ec3d2ab6058b762fc5cbfe7d1750dcd6"
 dependencies = [
  "proc-macro2",
  "quote",
