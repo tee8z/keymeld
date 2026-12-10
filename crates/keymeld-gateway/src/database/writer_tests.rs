@@ -18,7 +18,8 @@ use keymeld_core::{
 use keymeld_sdk::{
     AuthorizationCredentials, InitializeKeygenSessionRequest, SessionCredentials, UserCredentials,
 };
-use std::future::Future;
+use sqlx::SqliteConnection;
+use std::{collections::BTreeMap, future::Future};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -51,7 +52,7 @@ fn start(writer: DatabaseWriter) -> (CancellationToken, JoinHandle<Result<()>>) 
 
 async fn nonce_count(db: &Database) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM request_auth_nonces")
-        .fetch_one(db.inner.readers())
+        .fetch_one(db.db.readers())
         .await
         .unwrap()
 }
@@ -131,7 +132,7 @@ async fn cloned_databases_serialize_writes_and_reply_only_after_commit() {
             let committed: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM request_auth_nonces WHERE nonce_key = ?")
                     .bind(nonce)
-                    .fetch_one(db.inner.readers())
+                    .fetch_one(db.db.readers())
                     .await
                     .unwrap();
             assert_eq!(committed, 1, "reply preceded commit visibility");
@@ -157,7 +158,7 @@ async fn full_queue_rejects_before_admission_and_shutdown_drains_dropped_replies
         .unwrap();
     let migrations: Vec<(i64, bool)> =
         sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(db.inner.readers())
+            .fetch_all(db.db.readers())
             .await
             .unwrap();
     let (shutdown, task) = start(writer);
@@ -190,7 +191,7 @@ async fn full_queue_rejects_before_admission_and_shutdown_drains_dropped_replies
     assert_eq!(nonce_count(&reopened).await, 3);
     let reopened_migrations: Vec<(i64, bool)> =
         sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(reopened.inner.readers())
+            .fetch_all(reopened.db.readers())
             .await
             .unwrap();
     assert_eq!(reopened_migrations, migrations);
@@ -274,7 +275,7 @@ async fn waiting_write_times_out_when_queue_stays_full_past_deadline() {
         .unwrap();
     db.waiting_timeout = Duration::from_millis(40);
     let (shutdown, task) = start(writer);
-    let _full = db.inner.mutations().fill_queue().await;
+    let _full = db.db.mutations().fill_queue().await;
 
     let started = tokio::time::Instant::now();
     assert!(matches!(
@@ -302,7 +303,7 @@ async fn waiting_write_times_out_when_queue_stays_full_past_deadline() {
 async fn read_pool_enforces_query_only_and_read_only_connections() {
     let directory = tempfile::tempdir().unwrap();
     let (db, writer) = Database::open(&config(&directory)).await.unwrap();
-    let mut reader = db.inner.readers().acquire().await.unwrap();
+    let mut reader = db.db.readers().acquire().await.unwrap();
     let query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
         .fetch_one(&mut *reader)
         .await
@@ -335,7 +336,7 @@ async fn saturated_read_pool_does_not_block_readiness_probe() {
     let (db, writer) = Database::open(&configuration).await.unwrap();
     let (shutdown, task) = start(writer);
 
-    let _held_reader = db.inner.readers().acquire().await.unwrap();
+    let _held_reader = db.db.readers().acquire().await.unwrap();
     assert!(bounded(db.is_ready()).await);
     bounded(db.health_check()).await.unwrap();
 
@@ -431,20 +432,18 @@ async fn sole_writer_metrics_record_real_writes_rollbacks_and_rejections() {
     let rolled_back_before = db_write_outcome_count(WriteOutcome::RolledBack);
     let rejected_before = db_write_outcome_count(WriteOutcome::Rejected);
     let duration_before = db_write_duration_count();
+    let now = DbUtils::current_timestamp() as u64;
 
-    bounded(db.execute(|connection, _| Box::pin(insert(connection, "metric-ok"))))
+    bounded(db.claim_request_auth_nonce("metric-ok".to_string(), now))
         .await
         .unwrap();
-    let _ = bounded(db.execute(|connection, _| {
-        Box::pin(async move {
-            insert(connection, "metric-rollback").await?;
-            Err::<(), ApiError>(ApiError::conflict("rollback"))
-        })
-    }))
-    .await;
-    let full = db.inner.mutations().fill_queue().await;
     assert!(matches!(
-        bounded(db.execute(|connection, _| Box::pin(insert(connection, "metric-rejected")))).await,
+        bounded(db.claim_request_auth_nonce("metric-ok".to_string(), now)).await,
+        Err(ApiError::Unauthorized(_))
+    ));
+    let full = db.db.mutations().fill_queue().await;
+    assert!(matches!(
+        bounded(db.claim_request_auth_nonce("metric-rejected".to_string(), now)).await,
         Err(ApiError::DatabaseUnavailable)
     ));
     drop(full);
@@ -459,12 +458,67 @@ async fn sole_writer_metrics_record_real_writes_rollbacks_and_rejections() {
 }
 
 #[tokio::test]
+async fn non_waiting_macro_writes_reject_fast_when_closing_while_writer_is_held() {
+    use crate::metrics::db_write_outcome_count;
+    use sole_writer::WriteOutcome;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (db, writer) = Database::open_with_capacity(&config(&directory), 4)
+        .await
+        .unwrap();
+    let (shutdown, task) = start(writer);
+    let (release, caller) = hold_write(&db).await;
+
+    shutdown.cancel();
+    bounded(db.closing.cancelled()).await;
+    assert!(!db.is_ready().await);
+
+    let rejected_before = db_write_outcome_count(WriteOutcome::Rejected);
+    let now = DbUtils::current_timestamp() as u64;
+    assert!(matches!(
+        timeout(
+            Duration::from_millis(500),
+            db.claim_request_auth_nonce("during-shutdown".to_string(), now),
+        )
+        .await
+        .expect("non-waiting write blocked during shutdown"),
+        Err(ApiError::DatabaseUnavailable)
+    ));
+    assert!(matches!(
+        timeout(
+            Duration::from_millis(500),
+            db.cleanup_expired_keygen_sessions(),
+        )
+        .await
+        .expect("cleanup write blocked during shutdown"),
+        Err(ApiError::DatabaseUnavailable)
+    ));
+    assert!(db_write_outcome_count(WriteOutcome::Rejected) >= rejected_before + 2);
+
+    release.send(()).unwrap();
+    bounded(caller).await.unwrap().unwrap();
+    bounded(task).await.unwrap().unwrap();
+
+    let (reopened, writer) = Database::open(&config(&directory)).await.unwrap();
+    assert_eq!(
+        nonce_count(&reopened).await,
+        1,
+        "only the already-admitted held write should have committed"
+    );
+    let (shutdown, task) = start(writer);
+    shutdown.cancel();
+    bounded(task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn lost_reply_after_admission_has_a_distinct_unknown_outcome() {
     let directory = tempfile::tempdir().unwrap();
     let (db, writer) = Database::open(&config(&directory)).await.unwrap();
-    let (reached, _release) = db.inner.mutations().hold();
+    let (reached, _release) = db.db.mutations().hold();
     bounded(reached).await.unwrap();
-    let mut request = Box::pin(db.execute(|connection, _| Box::pin(insert(connection, "unknown"))));
+    let mut request = Box::pin(
+        db.claim_request_auth_nonce("unknown".to_string(), DbUtils::current_timestamp() as u64),
+    );
     assert!(futures::poll!(&mut request).is_pending());
     // Simulate a failed writer after admission by aborting the sole-writer task.
     writer.abort_for_test().await;
@@ -480,7 +534,7 @@ async fn failed_commit_rolls_back_cleanly_and_leaves_writer_healthy() {
     let (db, writer) = Database::open(&config(&directory)).await.unwrap();
     let (shutdown, task) = start(writer);
 
-    db.inner.mutations().fail_commit_after(0).await;
+    db.db.mutations().fail_commit_after(0).await;
     assert!(matches!(
         db.execute(|connection, _| Box::pin(insert(connection, "rolled-back")))
             .await,
@@ -581,7 +635,7 @@ async fn rejected_and_canceled_reservations_cannot_publish_an_uncommitted_roster
     // Hold admission full. A rejected reservation must not create a
     // process-local assignment or a database row.
     let (shutdown, task) = start(writer);
-    let full = db.inner.mutations().fill_queue().await;
+    let full = db.db.mutations().fill_queue().await;
     assert!(matches!(
         bounded(db.reserve_keygen_session(&request, planned.coordinator_enclave)).await,
         Err(ApiError::DatabaseUnavailable)
