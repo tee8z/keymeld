@@ -583,4 +583,47 @@ mod nonce_security_tests {
             assert!(processor.user_sessions.is_empty());
         }
     }
+
+    #[test]
+    fn restarted_enclave_never_reuses_musig2_nonces_across_identical_sessions() {
+        // Simulate repeated enclave crashes/restarts re-entering NonceGeneration for the exact
+        // same session, user, private key, and batch items (regular + adaptor). Every round MUST
+        // derive fresh randomness and never emit a duplicate public nonce.
+        let regular_id = Uuid::from_u128(10);
+        let adaptor_id = Uuid::from_u128(20);
+        let cfg_id = Uuid::from_u128(30);
+        let mut seen = BTreeSet::new();
+
+        for _restart in 0..8 {
+            let (mut proc, user, key) = processor();
+            let mut adaptor_cfg = AdaptorConfig::single(point());
+            adaptor_cfg.adaptor_id = cfg_id;
+            let items = BTreeMap::from([
+                (regular_id, item(regular_id, vec![])),
+                (adaptor_id, item(adaptor_id, vec![adaptor_cfg])),
+            ]);
+            proc.set_batch_items(items).unwrap();
+            let nonces = proc.generate_batch_nonces(&user, 0, &key).unwrap();
+            for nonce in nonces.values() {
+                match nonce {
+                    NonceData::Regular(n) => {
+                        assert!(
+                            seen.insert(n.serialize()),
+                            "MuSig2 regular public nonce reused across enclave restart!"
+                        );
+                    }
+                    NonceData::Adaptor(list) => {
+                        for (_, n) in list {
+                            assert!(
+                                seen.insert(n.serialize()),
+                                "MuSig2 adaptor public nonce reused across enclave restart!"
+                            );
+                        }
+                    }
+                    NonceData::Batch(_) => panic!("unexpected nested batch"),
+                }
+            }
+        }
+        assert_eq!(seen.len(), 16);
+    }
 }

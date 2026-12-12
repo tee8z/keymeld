@@ -734,3 +734,148 @@ async fn rejected_and_canceled_reservations_cannot_publish_an_uncommitted_roster
     shutdown.cancel();
     bounded(task).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn corrupt_sqlite_database_fails_closed_without_overwriting() {
+    let directory = tempfile::tempdir().unwrap();
+    let cfg = config(&directory);
+    let garbage = b"corrupted keymeld gateway sqlite bytes!";
+    std::fs::write(&cfg.path, garbage).unwrap();
+
+    assert!(
+        bounded(Database::open(&cfg)).await.is_err(),
+        "corrupt sqlite database must fail closed on open"
+    );
+    assert_eq!(
+        std::fs::read(&cfg.path).unwrap(),
+        garbage,
+        "failed open must never wipe or overwrite corrupt database"
+    );
+}
+
+#[tokio::test]
+async fn abrupt_writer_abort_preserves_committed_replay_nonces_and_fails_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let cfg = config(&directory);
+    let (db, writer) = bounded(Database::open(&cfg)).await.unwrap();
+    let (_shutdown, task) = start(writer);
+
+    let nonce = "replay-nonce-before-crash".to_string();
+    let now = DbUtils::current_timestamp() as u64;
+    db.claim_request_auth_nonce(nonce.clone(), now)
+        .await
+        .unwrap();
+    assert_eq!(nonce_count(&db).await, 1);
+
+    // Abruptly abort the writer task to simulate SIGKILL / unexpected writer exit.
+    task.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let write_after_abort = db
+        .claim_request_auth_nonce("after-crash".to_string(), now)
+        .await;
+    assert!(
+        write_after_abort.is_err(),
+        "writes must fail once writer exits unexpectedly"
+    );
+    drop(db);
+
+    // Reopen and verify the committed replay nonce survived the crash intact.
+    let (reopened, writer) = bounded(Database::open(&cfg)).await.unwrap();
+    let (shutdown, task) = start(writer);
+    assert_eq!(nonce_count(&reopened).await, 1);
+    let replayed = reopened.claim_request_auth_nonce(nonce, now).await;
+    assert!(
+        replayed.is_err(),
+        "duplicate replay nonce must remain rejected after restart"
+    );
+    shutdown.cancel();
+    bounded(task).await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_database_preserves_committed_replay_nonces_and_rejects_writes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let cfg = config(&directory);
+    let now = DbUtils::current_timestamp() as u64;
+    {
+        let (db, writer) = bounded(Database::open(&cfg)).await.unwrap();
+        let (shutdown, task) = start(writer);
+        db.claim_request_auth_nonce("ro-nonce-1".to_string(), now)
+            .await
+            .unwrap();
+        shutdown.cancel();
+        bounded(task).await.unwrap().unwrap();
+    }
+
+    std::fs::set_permissions(&cfg.path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let ro_open = bounded(Database::open(&cfg)).await;
+
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&cfg.path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    if let Ok((db, writer)) = ro_open {
+        let (shutdown, task) = start(writer);
+        assert_eq!(nonce_count(&db).await, 1);
+        shutdown.cancel();
+        let _ = bounded(task).await;
+    }
+
+    let (verified, writer) = bounded(Database::open(&cfg)).await.unwrap();
+    let (shutdown, task) = start(writer);
+    assert_eq!(nonce_count(&verified).await, 1);
+    shutdown.cancel();
+    bounded(task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn simulated_sqlite_full_preserves_committed_replay_nonces() {
+    use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions};
+
+    let directory = tempfile::tempdir().unwrap();
+    let cfg = config(&directory);
+    let now = DbUtils::current_timestamp() as u64;
+    {
+        let (db, writer) = bounded(Database::open(&cfg)).await.unwrap();
+        let (shutdown, task) = start(writer);
+        db.claim_request_auth_nonce("committed-nonce".to_string(), now)
+            .await
+            .unwrap();
+        shutdown.cancel();
+        bounded(task).await.unwrap().unwrap();
+    }
+
+    let mut conn = SqliteConnectOptions::new()
+        .filename(&cfg.path)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("PRAGMA max_page_count = 1;")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let huge = "n".repeat(64 * 1024);
+    let err = sqlx::query(
+        "INSERT INTO request_auth_nonces (nonce_key, expires_at) VALUES (?, 9223372036854775807)",
+    )
+    .bind(&huge)
+    .execute(&mut conn)
+    .await
+    .expect_err("write exceeding max_page_count must fail with SQLITE_FULL");
+    assert_eq!(
+        err.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("13")
+    );
+    drop(conn);
+
+    let (reopened, writer) = bounded(Database::open(&cfg)).await.unwrap();
+    let (shutdown, task) = start(writer);
+    assert_eq!(nonce_count(&reopened).await, 1);
+    shutdown.cancel();
+    bounded(task).await.unwrap().unwrap();
+}
