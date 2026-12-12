@@ -16,6 +16,11 @@ e2e/test-results
 # Contains mutation testing data
 **/mutants.out*/
 
+# Fuzzing build outputs and local corpora/crash artifacts
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore

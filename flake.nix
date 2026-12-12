@@ -886,6 +886,19 @@ EOF
       {
         # Development shell
         devShells.default = devShell;
+        # Nightly toolchain + cargo-fuzz for libFuzzer targets under fuzz/.
+        devShells.fuzz = pkgs.mkShell {
+          buildInputs = commonDeps ++ [
+            (pkgs.rust-bin.selectLatestNightlyWith (toolchain:
+              toolchain.minimal.override { extensions = [ "llvm-tools-preview" ]; }
+            ))
+            pkgs.cargo-fuzz
+            pkgs.just
+          ];
+          nativeBuildInputs = commonDeps;
+          CARGO_INCREMENTAL = "0";
+          SQLX_OFFLINE = "true";
+        };
 
         # Individual packages
         packages = {
