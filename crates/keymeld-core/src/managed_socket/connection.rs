@@ -1132,3 +1132,101 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    struct EchoHandler;
+
+    impl ServerCommandHandler<String, String> for EchoHandler {
+        fn handle_command(
+            &self,
+            command: String,
+        ) -> Pin<Box<dyn Future<Output = Result<String, anyhow::Error>> + Send + '_>> {
+            Box::pin(async move { Ok(command) })
+        }
+    }
+
+    #[tokio::test]
+    async fn server_handler_rejects_oversized_frame_and_survives_truncated_eof() {
+        let timeout_cfg = TimeoutConfig::default();
+
+        // 1. Direct frame-reader checks: oversized length prefix, truncated body, corrupt bincode,
+        // and clean EOF at frame boundary.
+        let (mut client, server) = tokio::io::duplex(256);
+        let (mut reader, _writer) = tokio::io::split(server);
+        client.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
+        let mut hdr = [0u8; FRAME_HEADER_SIZE];
+        let err = ServerHandler::<String, String>::read_request_from_reader(
+            &mut reader,
+            &mut hdr,
+            &timeout_cfg,
+        )
+        .await
+        .expect_err("oversized length prefix must fail without OOM");
+        assert!(err.to_string().contains("Message too large"));
+
+        let (mut client, server) = tokio::io::duplex(256);
+        let (mut reader, _writer) = tokio::io::split(server);
+        client.write_all(&100u32.to_be_bytes()).await.unwrap();
+        client.write_all(b"short").await.unwrap();
+        drop(client);
+        let err = ServerHandler::<String, String>::read_request_from_reader(
+            &mut reader,
+            &mut hdr,
+            &timeout_cfg,
+        )
+        .await
+        .expect_err("truncated body EOF must fail");
+        assert!(err.to_string().contains("Failed to read message body"));
+
+        let (mut client, server) = tokio::io::duplex(256);
+        let (mut reader, _writer) = tokio::io::split(server);
+        let garbage = b"\xff\xff\xff\xff\xff";
+        client
+            .write_all(&(garbage.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        client.write_all(garbage).await.unwrap();
+        let err = ServerHandler::<String, String>::read_request_from_reader(
+            &mut reader,
+            &mut hdr,
+            &timeout_cfg,
+        )
+        .await
+        .expect_err("corrupt bincode payload must fail");
+        assert!(err.to_string().contains("Failed to deserialize request"));
+
+        // 2. Full connection loop closes cleanly and resets active_connections to 0 on peer fault.
+        for payload in [
+            u32::MAX.to_be_bytes().to_vec(),
+            [100u32.to_be_bytes().as_slice(), b"short"].concat(),
+        ] {
+            let (mut client, server) = tokio::io::duplex(256);
+            let active = Arc::new(AtomicU32::new(0));
+            let active_check = active.clone();
+            let rate = Arc::new(RequestRateTracker::default());
+            let handler: ServerHandler<String, String> =
+                ServerHandler::new(Arc::new(EchoHandler), Arc::new(MetricsTracker::default()));
+            let task = tokio::spawn(async move {
+                handler
+                    .handle_connection(server, active, rate, TimeoutConfig::default())
+                    .await
+            });
+            client.write_all(&payload).await.unwrap();
+            drop(client);
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .expect("faulted connection must not hang")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                active_check.load(Ordering::Acquire),
+                0,
+                "active_connections must return to 0 after faulted connection closes"
+            );
+        }
+    }
+}
