@@ -865,6 +865,14 @@ vsock-proxy cmd:
     nix develop -c vsock-proxy {{cmd}}
 
 # =============================================================================
+# Property Testing (proptest)
+# =============================================================================
+
+# Run property-based tests (override case count with `just proptest 1024`)
+proptest cases="256":
+    PROPTEST_CASES={{cases}} cargo test --workspace --test properties
+
+# =============================================================================
 # Fuzz Testing (libFuzzer / cargo-fuzz)
 # =============================================================================
 
