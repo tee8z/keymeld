@@ -1,0 +1,34 @@
+# Workspace-wide cargo-mutants configuration for tee8z/keymeld.
+# Run scoped campaigns on lab-builder via lab-job + lab-gate:
+#   just mutants -p keymeld-core -f crates/keymeld-core/src/request_auth.rs
+#   just mutants-diff
+
+# Skip thin binary entrypoints, tests, examples, and standalone fuzz targets.
+exclude_globs = [
+    "crates/*/src/main.rs",
+    "crates/*/src/bin/**",
+    "crates/*/tests/**",
+    "examples/**",
+    "fuzz/**",
+]
+
+# Skip Debug/Display formatting impls and wasm32-only clock helper (not compiled on native hosts).
+exclude_re = [
+    "impl.*Debug for",
+    "impl.*Display for",
+    "fn fmt\\(",
+    "now_timestamp_secs",
+]
+
+# Bound individual mutant test runs cleanly so infinite loops fail fast.
+timeout_multiplier = 3.0
+minimum_test_timeout = 20
+
+# Keep workspace Cargo.lock pinned during mutation builds.
+additional_cargo_args = ["--locked"]
+
+# Documented equivalent/untested mutants from Phase 4 Tier-1 audit:
+# - crates/keymeld-core/src/request_auth.rs (RequestAuth::parse, `parts[3].len() != 128` || -> &&):
+#   equivalent because `hex::decode_to_slice(parts[3], &mut [0; 64])` immediately enforces 128 hex chars.
+# - crates/keymeld-core/src/request_auth.rs (`now_timestamp_secs` under `#[cfg(target_arch = "wasm32")]`):
+#   WASM-only branch not compiled on native x86_64-linux hosts.
