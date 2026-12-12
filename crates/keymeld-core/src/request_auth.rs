@@ -258,4 +258,13 @@ mod tests {
             assert!(RequestAuth::parse(&header).is_err());
         }
     }
+
+    #[test]
+    fn delete_key_scope_binds_version_and_key_id() {
+        assert_eq!(
+            delete_key_scope("key-1"),
+            "keymeld-delete-user-key-v1:key-1"
+        );
+        assert_ne!(delete_key_scope("key-1"), delete_key_scope("key-2"));
+    }
 }

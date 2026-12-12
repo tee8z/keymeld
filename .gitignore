@@ -77,3 +77,6 @@ logs/*
 crates/keymeld-gateway/static/*.min.js
 crates/keymeld-gateway/static/*.min.css
 crates/keymeld-gateway/static/app.debug.js
+
+# Mutation testing outputs
+mutants.out*/

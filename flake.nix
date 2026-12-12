@@ -189,6 +189,8 @@
           buildInputs = commonDeps ++ [
             rustToolchain
             pkgs.just
+            pkgs.cargo-mutants
+            pkgs.cargo-nextest
             pkgs.bc
             pkgs.sqlx-cli
             pkgs.bitcoin

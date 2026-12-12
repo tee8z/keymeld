@@ -534,8 +534,70 @@ mod tests {
         let mut wire = serde_json::to_value(&envelope).unwrap();
         wire["policy"] = serde_json::json!("must not be accepted");
         assert!(serde_json::from_value::<EnclaveEnvelope>(wire).is_err());
+        envelope.ciphertext = "00".repeat(MAX_CIPHERTEXT_BYTES);
+        assert!(envelope.validate_bounds().is_ok());
         envelope.ciphertext = "00".repeat(MAX_CIPHERTEXT_BYTES + 1);
         assert!(envelope.validate_bounds().is_err());
+        assert_eq!(MAX_CIPHERTEXT_BYTES, MAX_PLAINTEXT_BYTES + 512);
+        assert_eq!(MAX_WIRE_BYTES, MAX_CIPHERTEXT_BYTES * 2 + 1024);
+
+        // Reject malformed correlation_id (uppercase, wrong length, non-hex).
+        for bad_corr in ["A".repeat(64), "a".repeat(63), "z".repeat(64)] {
+            let mut bad = request().encrypt().unwrap();
+            bad.correlation_id = bad_corr;
+            assert!(bad.validate_bounds().is_err());
+        }
+    }
+
+    #[test]
+    fn confidential_request_and_response_enforce_route_header_key_and_plaintext_bounds() {
+        // ConfidentialRequest::verify rejects a nil opaque_route_id.
+        let mut req = request();
+        req.header.opaque_route_id = Uuid::nil();
+        assert!(req
+            .verify(&req.header, &req.enclave_public_key, req.enclave_key_epoch)
+            .is_err());
+
+        // ConfidentialResponse::decrypt rejects mismatched outer envelope header.
+        let valid_req = request();
+        let outcome = Outcome::new(
+            valid_req.command.clone(),
+            EnclaveOutcome::System(SystemOutcome::Success),
+        );
+        let mut resp_env = ConfidentialResponse::encrypt(&valid_req, outcome, &[1; 32]).unwrap();
+        let response_secret = SecretKey::from_byte_array([3; 32]).unwrap();
+        resp_env.destination_enclave = EnclaveId::new(99);
+        assert!(ConfidentialResponse::decrypt(&resp_env, &valid_req, &response_secret).is_err());
+
+        // ConfidentialResponse::decrypt rejects a response key that disagrees with response_secret.
+        let wrong_secret = SecretKey::from_byte_array([7; 32]).unwrap();
+        let wrong_pub = public(7);
+        let mut resp_obj = ConfidentialResponse {
+            header: valid_req.header.clone(),
+            request_digest: valid_req.digest().unwrap(),
+            response_public_key: valid_req.response_public_key.clone(),
+            outcome: Outcome::new(
+                valid_req.command.clone(),
+                EnclaveOutcome::System(SystemOutcome::Success),
+            ),
+            signature: Vec::new(),
+        };
+        let sig =
+            sign_authorization(&[1; 32], "confidential-response-v1", &resp_obj.payload()).unwrap();
+        resp_obj.signature = sig;
+        let forged_key_env = encrypt(&resp_obj.header, &wrong_pub, &resp_obj).unwrap();
+        assert!(ConfidentialResponse::decrypt(&forged_key_env, &valid_req, &wrong_secret).is_err());
+
+        // decrypt rejects plaintext exceeding MAX_PLAINTEXT_BYTES even if ciphertext fits MAX_CIPHERTEXT_BYTES.
+        let oversized_plaintext = vec![b' '; MAX_PLAINTEXT_BYTES + 2];
+        let ct = SecureCrypto::ecies_encrypt(
+            &PublicKey::from_secret_key(&Secp256k1::new(), &response_secret),
+            &oversized_plaintext,
+        )
+        .unwrap();
+        assert!(ct.len() <= MAX_CIPHERTEXT_BYTES);
+        let oversized_env = valid_req.header.wrap(ct).unwrap();
+        assert!(decrypt::<serde_json::Value>(&oversized_env, &response_secret).is_err());
     }
 
     /// The largest signing round sends every participant's nonces for every item in one
