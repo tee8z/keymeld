@@ -1,0 +1,70 @@
+# Standalone libFuzzer workspace for KeyMeld protocol framing, encrypted
+# payloads, request-auth headers, authorization manifests, escrow payloads,
+# and gateway config/attestation parsing. Kept separate from the main workspace
+# so normal builds and Cargo.lock stay untouched. Build and run inside
+# `nix develop .#fuzz`.
+[package]
+name = "keymeld-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+bincode = "1.3"
+keymeld-core = { path = "../crates/keymeld-core", features = ["escrow"] }
+keymeld-gateway = { path = "../crates/keymeld-gateway", features = ["escrow"] }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.8"
+
+[profile.release]
+debug = "line-tables-only"
+
+[[bin]]
+name = "protocol_wire_messages"
+path = "fuzz_targets/protocol_wire_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encrypted_payloads"
+path = "fuzz_targets/encrypted_payloads.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request_auth_headers"
+path = "fuzz_targets/request_auth_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "authorization_manifests"
+path = "fuzz_targets/authorization_manifests.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "escrow_protocol_payloads"
+path = "fuzz_targets/escrow_protocol_payloads.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gateway_config"
+path = "fuzz_targets/gateway_config.rs"
+test = false
+doc = false
+bench = false
