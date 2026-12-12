@@ -52,6 +52,7 @@ escrow = ["keymeld-core/escrow"]
 test-support = []
 
 [dev-dependencies]
+proptest = { workspace = true }
 keymeld-sdk = { path = "../keymeld-sdk" }
 axum = { workspace = true }
 base64 = "0.23"
