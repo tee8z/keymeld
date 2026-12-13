@@ -337,4 +337,55 @@ mod tests {
             decrypted_data.aggregate_pubkey
         );
     }
+
+    #[test]
+    fn keygen_participant_session_data_tracks_and_returns_public_keys() {
+        let u1 = UserId::new_v7();
+        let u2 = UserId::new_v7();
+        let pk1 = vec![0xAA; 33];
+        let pk2 = vec![0xBB; 33];
+
+        let mut data = KeygenParticipantSessionData::new_with_public_key(u1, pk1.clone());
+        assert_eq!(data.participant_count(), 1);
+        assert_eq!(data.get_all_public_keys(), vec![pk1.clone()]);
+
+        data.add_participant(u2, pk2.clone());
+        assert_eq!(data.participant_count(), 2);
+        let all = data.get_all_public_keys();
+        assert_eq!(all.len(), 2);
+        assert!(all.contains(&pk1));
+        assert!(all.contains(&pk2));
+    }
+
+    #[test]
+    fn signing_participant_session_data_nonces_and_partial_signature_roundtrip() {
+        use keymeld_core::{FirstRound, KeyAggContext, PublicKey};
+        use secp256k1::{Secp256k1, SecretKey};
+
+        let secp = Secp256k1::new();
+        let pk1 = PublicKey::from_secret_key(&secp, &SecretKey::from_byte_array([1; 32]).unwrap());
+        let pk2 = PublicKey::from_secret_key(&secp, &SecretKey::from_byte_array([2; 32]).unwrap());
+        let ctx = KeyAggContext::new([pk1, pk2]).unwrap();
+        let first_round = FirstRound::new(ctx, [3; 32], 0, Default::default()).unwrap();
+        let nonce = first_round.our_public_nonce();
+        let partial = PartialSignature::try_from([7u8; 32].as_slice()).unwrap();
+
+        let data = SigningParticipantSessionData::new()
+            .with_nonces(nonce.clone())
+            .with_partial_signature(partial);
+        assert_eq!(data.public_nonces, Some(nonce.clone()));
+        assert_eq!(data.partial_signature, Some(partial));
+
+        let json = serde_json::to_string(&data).unwrap();
+        let decoded: SigningParticipantSessionData = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.public_nonces, Some(nonce));
+        assert_eq!(decoded.partial_signature, Some(partial));
+
+        // Wrong partial signature length (31 bytes != 32) must fail deserialization
+        let bad_len_json = serde_json::json!({
+            "public_nonces": null,
+            "partial_signature": vec![7u8; 31]
+        });
+        assert!(serde_json::from_value::<SigningParticipantSessionData>(bad_len_json).is_err());
+    }
 }

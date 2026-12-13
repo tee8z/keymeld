@@ -94,3 +94,27 @@ impl fmt::Display for UserSignature {
 
 static SESSION_SIGNATURE_HEADER: HeaderName = HeaderName::from_static("x-session-signature");
 static USER_SIGNATURE_HEADER: HeaderName = HeaderName::from_static("x-user-signature");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_and_user_signature_headers_encode_and_decode() {
+        let session = SessionSignature("v1:1700000000:abcd:sig1".to_string());
+        let mut encoded_session = Vec::new();
+        session.encode(&mut encoded_session);
+        assert_eq!(encoded_session.len(), 1);
+        assert_eq!(encoded_session[0], "v1:1700000000:abcd:sig1");
+        let decoded_session = SessionSignature::decode(&mut encoded_session.iter()).unwrap();
+        assert_eq!(decoded_session, session);
+
+        let user = UserSignature("v1:1700000000:ef01:sig2".to_string());
+        let mut encoded_user = Vec::new();
+        user.encode(&mut encoded_user);
+        assert_eq!(encoded_user.len(), 1);
+        assert_eq!(encoded_user[0], "v1:1700000000:ef01:sig2");
+        let decoded_user = UserSignature::decode(&mut encoded_user.iter()).unwrap();
+        assert_eq!(decoded_user, user);
+    }
+}

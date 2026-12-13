@@ -201,4 +201,92 @@ mod tests {
             "backoff exceeded max_delay cap: {elapsed:?}"
         );
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_random_u64_produces_nontrivial_values() {
+        let samples: Vec<u64> = (0..8).map(|_| random_u64()).collect();
+        assert!(samples.iter().any(|&v| v > 1));
+        assert!(samples.windows(2).any(|w| w[0] != w[1]));
+    }
+
+    #[tokio::test]
+    async fn test_sleep_waits_for_duration() {
+        let start = std::time::Instant::now();
+        sleep(std::time::Duration::from_millis(25)).await;
+        assert!(start.elapsed() >= std::time::Duration::from_millis(20));
+    }
+
+    #[tokio::test]
+    async fn test_poll_backoff_grows_multiplicatively() {
+        let config = PollingConfig {
+            max_attempts: 4,
+            initial_delay: std::time::Duration::from_millis(20),
+            max_delay: std::time::Duration::from_millis(200),
+            backoff_multiplier: 2.0,
+            jitter: 0.0,
+        };
+
+        let start = std::time::Instant::now();
+        let result: Result<(), SdkError> =
+            poll_until(&config, || async { Ok(PollResult::Pending) }).await;
+        let elapsed = start.elapsed();
+
+        assert!(result.is_err());
+        // Delays: 20 + 40 + 80 = 140ms (+ would be 66ms, / would be 35ms).
+        assert!(
+            elapsed >= std::time::Duration::from_millis(110),
+            "expected multiplicative backoff >= 110ms, got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_poll_zero_initial_delay_has_zero_jitter_range() {
+        let config = PollingConfig {
+            max_attempts: 7,
+            initial_delay: std::time::Duration::from_millis(0),
+            max_delay: std::time::Duration::from_millis(500),
+            backoff_multiplier: 1.0,
+            jitter: 500.0,
+        };
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(80),
+            poll_until(&config, || async { Ok(PollResult::Pending::<()>) }),
+        )
+        .await;
+        // With `*`, jitter_range = 0.0 * 500.0 = 0ms so 6 sleeps finish immediately.
+        // With `+`, jitter_range = 500ms so 6 sleeps far exceed 80ms.
+        assert!(
+            result.is_ok(),
+            "zero initial delay should not produce nonzero jitter"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_poll_applies_bounded_additive_jitter() {
+        let config = PollingConfig {
+            max_attempts: 16,
+            initial_delay: std::time::Duration::from_millis(2),
+            max_delay: std::time::Duration::from_millis(2),
+            backoff_multiplier: 1.0,
+            jitter: 10.0,
+        };
+
+        let start = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            poll_until(&config, || async { Ok(PollResult::Pending::<()>) }),
+        )
+        .await
+        .expect("jitter must stay bounded by modulo");
+        let elapsed = start.elapsed();
+
+        assert!(result.is_err());
+        // 15 sleeps of 2ms + Uniform(0..20)ms -> mean ~172ms (vs 30ms with no jitter).
+        assert!(
+            elapsed >= std::time::Duration::from_millis(70),
+            "expected positive additive jitter >= 70ms, got {elapsed:?}"
+        );
+    }
 }

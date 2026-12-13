@@ -730,4 +730,47 @@ mod kms_tests {
             .decrypt_private_key_with_dek(&other_dek, &encrypted)
             .is_err());
     }
+
+    #[test]
+    fn context_accessors_and_ecies_helpers_roundtrip() {
+        let (sk, pk) = SecureCrypto::generate_enclave_keypair().unwrap();
+        let mut ctx = EnclaveSharedContext::new(
+            EnclaveId::new(1),
+            pk.serialize().to_vec(),
+            sk.secret_bytes().to_vec(),
+            None,
+            TimeoutConfig::default(),
+        );
+
+        assert_eq!(ctx.get_master_dek(), None);
+        ctx.master_dek = Some([0x77; 32]);
+        assert_eq!(ctx.get_master_dek(), Some(&[0x77; 32]));
+
+        assert_eq!(ctx.get_enclave_public_key(&EnclaveId::new(9)), None);
+        ctx.add_enclave_public_key(EnclaveId::new(9), "02deadbeef".to_string());
+        assert_eq!(
+            ctx.get_enclave_public_key(&EnclaveId::new(9)),
+            Some("02deadbeef".to_string())
+        );
+
+        let session_secret = SessionSecret::from_bytes([0xab; 32]);
+        let enc_secret = ctx
+            .encrypt_session_secret_for_enclave(&hex::encode(pk.serialize()), &session_secret)
+            .unwrap();
+        let dec_secret = ctx
+            .decrypt_with_ecies(&enc_secret, "session secret")
+            .unwrap();
+        assert_eq!(dec_secret, [0xab; 32]);
+
+        let coord_priv = [0x33u8; 32];
+        let enc_coord = hex::encode(
+            SecureCrypto::ecies_encrypt_from_hex(&hex::encode(pk.serialize()), &coord_priv)
+                .unwrap(),
+        );
+        assert_eq!(
+            ctx.decrypt_private_key_from_coordinator(&enc_coord)
+                .unwrap(),
+            coord_priv
+        );
+    }
 }

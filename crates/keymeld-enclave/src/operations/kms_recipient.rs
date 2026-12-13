@@ -423,4 +423,208 @@ mod tests {
             [0x51; 32]
         );
     }
+
+    #[test]
+    fn decrypt_dek_enforces_exact_6144_byte_limit_and_validate_envelope_checks_every_field() {
+        use der::asn1::{AnyRef, OctetString, SetOfVec};
+        use spki::AlgorithmIdentifierRef;
+
+        let recipient = test_support::recipient();
+        let base_der = test_support::envelope(&test_support::public_key(&recipient), &[0x51; 32]);
+        let rebuild = |enveloped: &EnvelopedData| {
+            ContentInfo {
+                content_type: ENVELOPED_DATA,
+                content: Any::encode_from(enveloped).unwrap(),
+            }
+            .to_der()
+            .unwrap()
+        };
+        let decode_env = |der_bytes: &[u8]| -> EnvelopedData {
+            ContentInfo::from_der(der_bytes)
+                .unwrap()
+                .content
+                .decode_as()
+                .unwrap()
+        };
+
+        // Build valid DER envelopes of exact length 6144 (must succeed) and 6146 (must fail)
+        // by sizing the SubjectKeyIdentifier octet string.
+        let with_ski_len = |ski_len: usize| {
+            let mut env = decode_env(&base_der);
+            let CmsRecipientInfo::Ktri(mut ktri) = env.recip_infos.0.iter().next().unwrap().clone()
+            else {
+                panic!()
+            };
+            ktri.rid = RecipientIdentifier::SubjectKeyIdentifier(
+                OctetString::new(vec![1u8; ski_len]).unwrap().into(),
+            );
+            env.recip_infos = SetOfVec::try_from(vec![CmsRecipientInfo::Ktri(ktri)])
+                .unwrap()
+                .into();
+            rebuild(&env)
+        };
+        let probe = with_ski_len(5000);
+        let delta = 6144isize - probe.len() as isize;
+        let target_ski = (5000isize + delta) as usize;
+        let exact_6144 = with_ski_len(target_ski);
+        assert_eq!(exact_6144.len(), 6144);
+        assert_eq!(*recipient.decrypt_dek(&exact_6144).unwrap(), [0x51; 32]);
+        let over_6146 = with_ski_len(target_ski + 2);
+        assert_eq!(over_6146.len(), 6146);
+        assert!(recipient.decrypt_dek(&over_6146).is_err());
+
+        // Direct validate_envelope checks for every single field condition.
+        validate_envelope(&base_der).unwrap();
+
+        let mut env = decode_env(&base_der);
+        env.version = CmsVersion::V0;
+        assert!(validate_envelope(&rebuild(&env)).is_err());
+
+        let mut env = decode_env(&base_der);
+        let ktri = env.recip_infos.0.iter().next().unwrap().clone();
+        let mut ktri2 = ktri.clone();
+        if let CmsRecipientInfo::Ktri(ref mut info) = ktri2 {
+            info.rid = RecipientIdentifier::SubjectKeyIdentifier(
+                OctetString::new(vec![2u8; 20]).unwrap().into(),
+            );
+        }
+        env.recip_infos = SetOfVec::try_from(vec![ktri, ktri2]).unwrap().into();
+        assert!(validate_envelope(&rebuild(&env)).is_err());
+
+        let mutate_ktri = |f: &dyn Fn(&mut cms::enveloped_data::KeyTransRecipientInfo)| {
+            let mut env = decode_env(&base_der);
+            let CmsRecipientInfo::Ktri(mut info) = env.recip_infos.0.iter().next().unwrap().clone()
+            else {
+                panic!()
+            };
+            f(&mut info);
+            env.recip_infos = SetOfVec::try_from(vec![CmsRecipientInfo::Ktri(info)])
+                .unwrap()
+                .into();
+            rebuild(&env)
+        };
+
+        assert!(validate_envelope(&mutate_ktri(&|info| {
+            info.version = CmsVersion::V0;
+        }))
+        .is_err());
+        assert!(validate_envelope(&mutate_ktri(&|info| {
+            info.enc_key = OctetString::new(vec![0u8; 255]).unwrap();
+        }))
+        .is_err());
+        assert!(validate_envelope(&mutate_ktri(&|info| {
+            info.key_enc_alg.oid = DATA;
+        }))
+        .is_err());
+
+        // RSA-OAEP parameter checks: hash oid, hash non-null params, mask_gen oid,
+        // mask_gen hash oid, mask_gen hash non-null params, p_source oid, p_source non-empty label.
+        let non_null_any = Any::encode_from(&OctetString::new(vec![1u8]).unwrap()).unwrap();
+        let non_null_ref = AnyRef::from(&non_null_any);
+        let valid_sha256 = AlgorithmIdentifierRef {
+            oid: SHA256,
+            parameters: Some(AnyRef::NULL),
+        };
+        let oaep_cases = [
+            RsaOaepParams {
+                hash: AlgorithmIdentifierRef {
+                    oid: DATA,
+                    parameters: Some(AnyRef::NULL),
+                },
+                mask_gen: spki::AlgorithmIdentifier {
+                    oid: MGF1,
+                    parameters: Some(valid_sha256),
+                },
+                p_source: RsaOaepParams::default().p_source,
+            },
+            RsaOaepParams {
+                hash: AlgorithmIdentifierRef {
+                    oid: SHA256,
+                    parameters: Some(non_null_ref),
+                },
+                mask_gen: spki::AlgorithmIdentifier {
+                    oid: MGF1,
+                    parameters: Some(valid_sha256),
+                },
+                p_source: RsaOaepParams::default().p_source,
+            },
+            RsaOaepParams {
+                hash: valid_sha256,
+                mask_gen: spki::AlgorithmIdentifier {
+                    oid: DATA,
+                    parameters: Some(valid_sha256),
+                },
+                p_source: RsaOaepParams::default().p_source,
+            },
+            RsaOaepParams {
+                hash: valid_sha256,
+                mask_gen: spki::AlgorithmIdentifier {
+                    oid: MGF1,
+                    parameters: Some(AlgorithmIdentifierRef {
+                        oid: DATA,
+                        parameters: Some(AnyRef::NULL),
+                    }),
+                },
+                p_source: RsaOaepParams::default().p_source,
+            },
+            RsaOaepParams {
+                hash: valid_sha256,
+                mask_gen: spki::AlgorithmIdentifier {
+                    oid: MGF1,
+                    parameters: Some(AlgorithmIdentifierRef {
+                        oid: SHA256,
+                        parameters: Some(non_null_ref),
+                    }),
+                },
+                p_source: RsaOaepParams::default().p_source,
+            },
+            RsaOaepParams {
+                hash: valid_sha256,
+                mask_gen: spki::AlgorithmIdentifier {
+                    oid: MGF1,
+                    parameters: Some(valid_sha256),
+                },
+                p_source: AlgorithmIdentifierRef {
+                    oid: DATA,
+                    parameters: RsaOaepParams::default().p_source.parameters,
+                },
+            },
+            RsaOaepParams {
+                hash: valid_sha256,
+                mask_gen: spki::AlgorithmIdentifier {
+                    oid: MGF1,
+                    parameters: Some(valid_sha256),
+                },
+                p_source: AlgorithmIdentifierRef {
+                    oid: P_SPECIFIED,
+                    parameters: Some(non_null_ref),
+                },
+            },
+        ];
+        for bad_oaep in oaep_cases {
+            let encoded = Any::encode_from(&bad_oaep).unwrap();
+            let der = mutate_ktri(&|info| {
+                info.key_enc_alg.parameters = Some(encoded.clone());
+            });
+            assert!(validate_envelope(&der).is_err());
+        }
+
+        // Encrypted content checks: content_type, content_enc_alg oid, IV length, ciphertext length.
+        let mut env = decode_env(&base_der);
+        env.encrypted_content.content_type = ENVELOPED_DATA;
+        assert!(validate_envelope(&rebuild(&env)).is_err());
+
+        let mut env = decode_env(&base_der);
+        env.encrypted_content.content_enc_alg.oid = DATA;
+        assert!(validate_envelope(&rebuild(&env)).is_err());
+
+        let mut env = decode_env(&base_der);
+        env.encrypted_content.content_enc_alg.parameters =
+            Some(Any::encode_from(&OctetString::new(vec![0u8; 15]).unwrap()).unwrap());
+        assert!(validate_envelope(&rebuild(&env)).is_err());
+
+        let mut env = decode_env(&base_der);
+        env.encrypted_content.encrypted_content = Some(OctetString::new(vec![0u8; 32]).unwrap());
+        assert!(validate_envelope(&rebuild(&env)).is_err());
+    }
 }

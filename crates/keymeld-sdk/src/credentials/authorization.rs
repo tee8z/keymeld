@@ -55,3 +55,23 @@ impl std::fmt::Debug for AuthorizationCredentials {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_zeroizes_secret() {
+        let mut creds = std::mem::ManuallyDrop::new(
+            AuthorizationCredentials::from_secret(&[0x55u8; 32]).unwrap(),
+        );
+        let ptr: *mut AuthorizationCredentials = &mut *creds;
+        // SAFETY: `ptr` points to the live stack slot owned by `ManuallyDrop`,
+        // which will not run `Drop` again. `secret` is a plain `[u8; 32]` array.
+        let after_drop = unsafe {
+            std::ptr::drop_in_place(ptr);
+            std::ptr::read_volatile(std::ptr::addr_of!((*ptr).secret))
+        };
+        assert_eq!(after_drop, [0u8; 32]);
+    }
+}

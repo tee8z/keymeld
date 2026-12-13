@@ -755,6 +755,125 @@ mod tests {
 
         assert!(SecureCrypto::validate_encrypted_session_secret(None, None).is_err());
     }
+
+    #[test]
+    fn test_key_material_accessors_and_zeroize() {
+        let km_none = KeyMaterial::new(vec![4, 5, 6]);
+        assert_eq!(km_none.key_id(), None);
+        assert_eq!(km_none.data(), &[4, 5, 6]);
+
+        let mut km = KeyMaterial::with_id(vec![7, 8, 9], "key-42".to_string());
+        assert_eq!(km.key_id(), Some("key-42"));
+        assert_eq!(km.data(), &[7, 8, 9]);
+        km.zeroize_now();
+        assert_ne!(km.data(), &[7, 8, 9]);
+        assert!(km.data().iter().all(|&b| b == 0));
+        assert_ne!(km.key_id(), Some("key-42"));
+    }
+
+    #[test]
+    fn test_ecies_decrypt_length_boundaries_and_seed_length() {
+        let (sk, pk) = SecureCrypto::generate_enclave_keypair().unwrap();
+
+        let err = SecureCrypto::ecies_decrypt(&sk, &[0u8; 44]).unwrap_err();
+        assert!(err.to_string().contains("Ciphertext too short"));
+
+        let mut min_len = Vec::with_capacity(45);
+        min_len.extend_from_slice(&pk.serialize());
+        min_len.extend_from_slice(&[0u8; 12]);
+        let err = SecureCrypto::ecies_decrypt(&sk, &min_len).unwrap_err();
+        assert!(
+            !err.to_string().contains("Ciphertext too short"),
+            "unexpected error: {err}"
+        );
+
+        assert!(SecureCrypto::derive_private_key_from_seed(&[1u8; 31]).is_err());
+        assert!(SecureCrypto::derive_private_key_from_seed(&[1u8; 33]).is_ok());
+    }
+
+    #[test]
+    fn test_secure_crypto_wrappers_and_user_hmac() {
+        assert!(SecureCrypto::verify_attestation_and_extract_key(
+            "deadbeef",
+            &HashMap::new(),
+            "02",
+            &[0u8; 32],
+            1_800_000_000,
+        )
+        .is_err());
+
+        let secret = SessionSecret::new_random();
+        let secret_hex = secret.to_hex();
+
+        let enc_sig = secret.encrypt_signature(b"sig-data").unwrap();
+        assert_eq!(
+            SecureCrypto::decrypt_signature_data(&enc_sig, &secret_hex).unwrap(),
+            b"sig-data"
+        );
+
+        let enc_msg = secret.encrypt_message("msg-data").unwrap();
+        assert_eq!(
+            SecureCrypto::decrypt_message_data(&enc_msg, &secret_hex).unwrap(),
+            b"msg-data"
+        );
+
+        assert_eq!(
+            SecureCrypto::hash_message("hello"),
+            Sha256::digest(b"hello").to_vec()
+        );
+
+        let enc_cfg = SecureCrypto::encrypt_adaptor_configs(b"cfg-bytes", &secret_hex).unwrap();
+        assert_eq!(
+            SecureCrypto::decrypt_adaptor_configs(&enc_cfg, &secret_hex).unwrap(),
+            b"cfg-bytes"
+        );
+
+        let enc_asig =
+            SecureCrypto::encrypt_adaptor_signatures(b"asig-bytes", &secret_hex).unwrap();
+        assert_eq!(
+            SecureCrypto::decrypt_adaptor_signatures(&enc_asig, &secret_hex).unwrap(),
+            b"asig-bytes"
+        );
+
+        let enc_sess = SecureCrypto::encrypt_session_data("sess-val", &secret_hex).unwrap();
+        assert_eq!(
+            SecureCrypto::decrypt_session_data(&enc_sess, &secret_hex).unwrap(),
+            "sess-val"
+        );
+        assert!(SecureCrypto::encrypt_session_data("sess-val", &hex::encode([0u8; 31])).is_err());
+
+        let (enclave_sk, enclave_pk) = SecureCrypto::generate_enclave_keypair().unwrap();
+        let payload = vec![11u32, 22, 33];
+        let enc_struct = SecureCrypto::encrypt_structured_data_with_enclave_key(
+            &payload,
+            &hex::encode(enclave_pk.serialize()),
+        )
+        .unwrap();
+        let dec_struct: Vec<u32> =
+            SecureCrypto::decrypt_structured_data_with_enclave_key(&enc_struct, &enclave_sk)
+                .unwrap();
+        assert_eq!(dec_struct, payload);
+
+        // validate_user_hmac: compressed (33B), uncompressed (65B), and invalid cases.
+        let user_sk = SecretKey::from_byte_array([7; 32]).unwrap();
+        let user_pk = PublicKey::from_secret_key(SECP256K1, &user_sk);
+        let msg_hash: [u8; 32] = Sha256::digest(b"user-1:nonce-9").into();
+        let sig = SECP256K1
+            .sign_ecdsa(Message::from_digest(msg_hash), &user_sk)
+            .serialize_compact();
+        let valid_hmac = format!("user-1:nonce-9:{}", hex::encode(sig));
+        SecureCrypto::validate_user_hmac("user-1", &valid_hmac, &user_pk.serialize()).unwrap();
+        SecureCrypto::validate_user_hmac("user-1", &valid_hmac, &user_pk.serialize_uncompressed())
+            .unwrap();
+        assert!(
+            SecureCrypto::validate_user_hmac("user-1", "bad:format", &user_pk.serialize()).is_err()
+        );
+        assert!(
+            SecureCrypto::validate_user_hmac("other-user", &valid_hmac, &user_pk.serialize())
+                .is_err()
+        );
+        assert!(SecureCrypto::validate_user_hmac("user-1", &valid_hmac, &[0u8; 32]).is_err());
+    }
 }
 
 #[derive(Clone, ZeroizeOnDrop)]
@@ -1124,5 +1243,49 @@ mod session_secret_tests {
 
         let decrypted = secret.decrypt_message(&deserialized).unwrap();
         assert_eq!(message, decrypted);
+    }
+
+    #[test]
+    fn test_session_secret_zeroize_and_encrypted_data_bounds() {
+        let mut secret = SessionSecret::from_bytes([0x55; 32]);
+        secret.zeroize();
+        assert_eq!(secret.as_bytes(), &[0u8; 32]);
+
+        let at_limit = EncryptedData {
+            ciphertext: Vec::new(),
+            nonce: vec![0u8; 12],
+            context: "a".repeat(255),
+        };
+        let encoded_hex = at_limit.to_hex().unwrap();
+        let decoded_hex = EncryptedData::from_hex(&encoded_hex).unwrap();
+        assert_eq!(decoded_hex.context.len(), 255);
+        assert!(decoded_hex.ciphertext.is_empty());
+
+        let encoded_bytes = at_limit.to_bytes().unwrap();
+        let decoded_bytes = EncryptedData::from_bytes(&encoded_bytes).unwrap();
+        assert_eq!(decoded_bytes.context.len(), 255);
+        assert!(decoded_bytes.ciphertext.is_empty());
+
+        let over_limit = EncryptedData {
+            ciphertext: Vec::new(),
+            nonce: vec![0u8; 12],
+            context: "a".repeat(256),
+        };
+        assert!(over_limit.to_hex().is_err());
+        assert!(over_limit.to_bytes().is_err());
+
+        // Exact minimum length (1 + 3 + 12 = 16) succeeds; 15 bytes and 14 bytes fail.
+        let min_data = EncryptedData {
+            ciphertext: Vec::new(),
+            nonce: vec![7u8; 12],
+            context: "abc".to_string(),
+        };
+        let min_bytes = min_data.to_bytes().unwrap();
+        assert_eq!(min_bytes.len(), 16);
+        assert!(EncryptedData::from_bytes(&min_bytes).is_ok());
+        assert!(EncryptedData::from_hex(&hex::encode(&min_bytes)).is_ok());
+        assert!(EncryptedData::from_bytes(&min_bytes[..15]).is_err());
+        assert!(EncryptedData::from_hex(&hex::encode(&min_bytes[..15])).is_err());
+        assert!(EncryptedData::from_hex(&hex::encode(&min_bytes[..14])).is_err());
     }
 }

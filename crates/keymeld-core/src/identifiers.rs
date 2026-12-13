@@ -536,4 +536,43 @@ mod tests {
         assert!(CorrelationId::try_from(invalid_uuid).is_err());
         assert!(CorrelationId::parse(invalid_uuid).is_err());
     }
+
+    #[test]
+    fn test_identifier_accessors_and_conversions() {
+        let raw_uuid = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+
+        let user_id = UserId::from(raw_uuid);
+        assert_eq!(user_id.as_bytes(), raw_uuid.as_bytes());
+
+        let key_id = KeyId::from(raw_uuid);
+        assert_eq!(key_id.uuid(), raw_uuid);
+        assert_eq!(key_id.as_bytes(), raw_uuid.as_bytes());
+
+        let corr_from_uuid = CorrelationId::from(raw_uuid);
+        assert_eq!(*corr_from_uuid.inner(), raw_uuid);
+
+        let corr_from_string = CorrelationId::try_from(raw_uuid.to_string()).unwrap();
+        assert_eq!(*corr_from_string.inner(), raw_uuid);
+        assert!(CorrelationId::try_from("invalid".to_string()).is_err());
+
+        let corr_v7 = CorrelationId::new_v7();
+        assert!(!corr_v7.inner().is_nil());
+    }
+
+    #[cfg(feature = "sqlx")]
+    #[test]
+    fn test_correlation_id_sqlite_roundtrip() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+            let raw_uuid = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+            let expected = CorrelationId::from(raw_uuid);
+            let decoded: CorrelationId = sqlx::query_scalar("SELECT ?")
+                .bind(&expected)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(decoded, expected);
+        });
+    }
 }

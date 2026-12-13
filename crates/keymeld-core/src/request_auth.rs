@@ -257,6 +257,24 @@ mod tests {
         ] {
             assert!(RequestAuth::parse(&header).is_err());
         }
+        let short_nonce = format!(
+            "v1:1000:{}:{}",
+            hex::encode([3; 15]),
+            hex::encode(proof.signature.serialize_compact())
+        );
+        assert!(RequestAuth::parse(&short_nonce)
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid authentication proof encoding"));
+        let short_sig = format!(
+            "v1:1000:{}:{}",
+            hex::encode([3; 16]),
+            hex::encode([0u8; 63])
+        );
+        assert!(RequestAuth::parse(&short_sig)
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid authentication proof encoding"));
     }
 
     #[test]

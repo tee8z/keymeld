@@ -1616,15 +1616,12 @@ impl SessionStore {
             limit_clause
         );
 
-        let rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(query))
+        let rows = sqlx::query_as::<_, (SessionId, String)>(sqlx::AssertSqlSafe(query))
             .fetch_all(pool)
             .await?;
 
         let mut sessions = Vec::with_capacity(rows.len());
-        for (session_id_str, status_json) in rows {
-            let session_id: SessionId = SessionId::parse(&session_id_str)
-                .map_err(|e| ApiError::Serialization(format!("Failed to parse session ID: {e}")))?;
-
+        for (session_id, status_json) in rows {
             let mut status: KeygenSessionStatus =
                 serde_json::from_str(&status_json).map_err(|e| {
                     ApiError::Serialization(format!("Failed to deserialize keygen status: {e}"))
@@ -1661,15 +1658,12 @@ impl SessionStore {
             limit_clause
         );
 
-        let rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(query))
+        let rows = sqlx::query_as::<_, (SessionId, String)>(sqlx::AssertSqlSafe(query))
             .fetch_all(pool)
             .await?;
 
         let mut sessions = Vec::with_capacity(rows.len());
-        for (session_id_str, status_json) in rows {
-            let _session_id: SessionId = SessionId::parse(&session_id_str)
-                .map_err(|e| ApiError::Serialization(format!("Failed to parse session ID: {e}")))?;
-
+        for (_session_id, status_json) in rows {
             let status: SigningSessionStatus = serde_json::from_str(&status_json).map_err(|e| {
                 ApiError::Serialization(format!("Failed to deserialize signing status: {e}"))
             })?;
@@ -1678,5 +1672,1041 @@ impl SessionStore {
         }
 
         Ok(sessions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        database::store::initialize_writer_connection,
+        session::{keygen::KeygenCompleted, signing::SigningInitializingSession},
+    };
+    use keymeld_core::authorization::{
+        EnclaveRecipientAuthorization, RegistrationAuthorization, RegistrationContext,
+        SessionAuthorizationManifest, SignedSessionManifest, SigningAuthorization,
+    };
+    use keymeld_sdk::{SigningBatchItem, SigningMode};
+    use secp256k1::{Secp256k1, SecretKey};
+    use sqlx::sqlite::SqlitePoolOptions;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    async fn setup_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        initialize_writer_connection(&mut conn).await.unwrap();
+        sqlx::query(
+            "INSERT INTO enclave_public_keys (enclave_id, public_key, cached_at, expires_at, is_healthy) VALUES (1, 'pk1', 0, 9999999999, 1), (2, 'pk2', 0, 9999999999, 1)",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        drop(conn);
+        pool
+    }
+
+    fn keypair(seed: u8) -> ([u8; 32], Vec<u8>) {
+        let secret = [seed; 32];
+        let sk = SecretKey::from_byte_array(secret).unwrap();
+        let pk = PublicKey::from_secret_key(&Secp256k1::new(), &sk)
+            .serialize()
+            .to_vec();
+        (secret, pk)
+    }
+
+    struct SessionFixture {
+        session_id: SessionId,
+        u1: UserId,
+        u2: UserId,
+        signing_sk: [u8; 32],
+        u1_slot_sk: [u8; 32],
+        u2_slot_sk: [u8; 32],
+        u1_auth_sk: [u8; 32],
+        u1_auth_pk: Vec<u8>,
+        u2_auth_pk: Vec<u8>,
+        u1_pk: Vec<u8>,
+        u2_pk: Vec<u8>,
+        enclave_pk: Vec<u8>,
+        reserve_req: ReserveKeygenSessionRequest,
+        init_req: InitializeKeygenSessionRequest,
+    }
+
+    impl SessionFixture {
+        fn new(timeout_secs: u64, max_signing_sessions: Option<u32>) -> Self {
+            let session_id = SessionId::new_v7();
+            let u1 = UserId::new_v7();
+            let u2 = UserId::new_v7();
+            let (creator_sk, creator_pk) = keypair(1);
+            let (signing_sk, signing_pk) = keypair(2);
+            let (_, session_pk) = keypair(3);
+            let (u1_slot_sk, u1_slot_pk) = keypair(4);
+            let (u2_slot_sk, u2_slot_pk) = keypair(5);
+            let (_, enclave_pk) = keypair(6);
+            let (_, coord_pk) = keypair(7);
+            let (_, u1_pk) = keypair(8);
+            let (_, u2_pk) = keypair(9);
+            let (u1_auth_sk, u1_auth_pk) = keypair(10);
+            let (_, u2_auth_pk) = keypair(11);
+
+            let manifest = SessionAuthorizationManifest {
+                keygen_session_id: session_id.clone(),
+                coordinator_user_id: u1.clone(),
+                creator_pubkey: creator_pk,
+                signing_pubkey: signing_pk,
+                session_public_key: session_pk.clone(),
+                participant_verifiers: BTreeMap::from([
+                    (u1.clone(), u1_slot_pk),
+                    (u2.clone(), u2_slot_pk),
+                ]),
+                timeout_secs,
+                max_signing_sessions,
+                encrypted_taproot_tweak: "tweak".into(),
+                subset_definitions: vec![],
+                deposit_scope: None,
+            };
+            let signed_manifest = SignedSessionManifest::sign(manifest, &creator_sk).unwrap();
+            let reserve_req = ReserveKeygenSessionRequest {
+                authorization_manifest: signed_manifest.clone(),
+                keygen_session_id: session_id.clone(),
+                coordinator_user_id: u1.clone(),
+                expected_participants: vec![u1.clone(), u2.clone()],
+                timeout_secs,
+                max_signing_sessions,
+                encrypted_taproot_tweak: "tweak".into(),
+                subset_definitions: vec![],
+            };
+
+            let recipient_auth = EnclaveRecipientAuthorization::sign(
+                &signed_manifest,
+                BTreeMap::from([
+                    (u1.clone(), EnclaveId::new(1)),
+                    (u2.clone(), EnclaveId::new(1)),
+                ]),
+                BTreeMap::from([(EnclaveId::new(1), enclave_pk.clone())]),
+                &creator_sk,
+            )
+            .unwrap();
+            let mut init_req = InitializeKeygenSessionRequest {
+                recipient_authorization: recipient_auth,
+                authorization_signature: Vec::new(),
+                coordinator_pubkey: coord_pk,
+                session_public_key: session_pk,
+                encrypted_session_secret: "secret-abc".into(),
+                encrypted_session_data: "session-data".into(),
+                enclave_key_epoch: 1,
+            };
+            init_req
+                .sign_authorization(&session_id, &creator_sk)
+                .unwrap();
+
+            Self {
+                session_id,
+                u1,
+                u2,
+                signing_sk,
+                u1_slot_sk,
+                u2_slot_sk,
+                u1_auth_sk,
+                u1_auth_pk,
+                u2_auth_pk,
+                u1_pk,
+                u2_pk,
+                enclave_pk,
+                reserve_req,
+                init_req,
+            }
+        }
+
+        fn reg_request(
+            &self,
+            user: &UserId,
+            slot_sk: &[u8; 32],
+            pk: &[u8],
+            auth_pk: &[u8],
+            require_approval: bool,
+            ciphertext: &str,
+        ) -> RegisterKeygenParticipantRequest {
+            let ctx = RegistrationContext {
+                keygen_session_id: self.session_id.clone(),
+                manifest_hash: self.reserve_req.authorization_manifest.digest().unwrap(),
+                user_id: user.clone(),
+                enclave_id: EnclaveId::new(1),
+                enclave_key_epoch: 1,
+                public_key: pk.to_vec(),
+                auth_pubkey: auth_pk.to_vec(),
+                require_signing_approval: require_approval,
+            };
+            let auth = RegistrationAuthorization::sign(slot_sk, ctx, ciphertext).unwrap();
+            RegisterKeygenParticipantRequest {
+                registration_authorization: auth,
+                keygen_session_id: self.session_id.clone(),
+                user_id: user.clone(),
+                encrypted_private_key: ciphertext.to_string(),
+                public_key: pk.to_vec(),
+                encrypted_session_data: "sess-enc".into(),
+                enclave_public_key: hex::encode(&self.enclave_pk),
+                enclave_key_epoch: 1,
+                require_signing_approval: require_approval,
+                auth_pubkey: auth_pk.to_vec(),
+            }
+        }
+
+        fn signing_request(
+            &self,
+            signing_id: SessionId,
+            timeout_secs: u64,
+        ) -> CreateSigningSessionRequest {
+            let item = SigningBatchItem::new(
+                vec![0x11; 32],
+                "tweak".into(),
+                SigningMode::Regular {
+                    encrypted_message: "enc-msg".into(),
+                },
+            );
+            let enclave_item = item.to_enclave_batch_item();
+            let auth = SigningAuthorization::sign(
+                &self.signing_sk,
+                &self.session_id,
+                &signing_id,
+                timeout_secs,
+                std::slice::from_ref(&enclave_item),
+            )
+            .unwrap();
+            CreateSigningSessionRequest {
+                signing_authorization: auth,
+                signing_session_id: signing_id,
+                keygen_session_id: self.session_id.clone(),
+                timeout_secs,
+                batch_items: vec![item],
+            }
+        }
+
+        async fn create_completed_keygen(
+            &self,
+            store: &SessionStore,
+            pool: &SqlitePool,
+            now: OffsetDateTime,
+            u1_requires_approval: bool,
+        ) {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .reserve_keygen(&mut conn, &self.reserve_req, EnclaveId::new(1), now)
+                .await
+                .unwrap();
+            let secret = store
+                .initialize_keygen(&mut conn, &self.session_id, &self.init_req, now)
+                .await
+                .unwrap();
+            assert_eq!(secret, "secret-abc");
+
+            let reg1 = self.reg_request(
+                &self.u1,
+                &self.u1_slot_sk,
+                &self.u1_pk,
+                &self.u1_auth_pk,
+                u1_requires_approval,
+                "aabb",
+            );
+            let reg2 = self.reg_request(
+                &self.u2,
+                &self.u2_slot_sk,
+                &self.u2_pk,
+                &self.u2_auth_pk,
+                false,
+                "ccdd",
+            );
+            assert_eq!(
+                store
+                    .register_keygen_participant_with_encrypted_data(
+                        &mut conn,
+                        &self.session_id,
+                        &reg1,
+                        EnclaveId::new(1),
+                        1,
+                        "sess-1",
+                        "aabb",
+                        now,
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                store
+                    .register_keygen_participant_with_encrypted_data(
+                        &mut conn,
+                        &self.session_id,
+                        &reg2,
+                        EnclaveId::new(1),
+                        1,
+                        "sess-2",
+                        "ccdd",
+                        now,
+                    )
+                    .await
+                    .unwrap(),
+                2
+            );
+            drop(conn);
+
+            let KeygenSessionStatus::CollectingParticipants(collecting) = store
+                .get_keygen_by_id(pool, &self.session_id)
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected collecting keygen");
+            };
+            let completed = KeygenSessionStatus::Completed(
+                KeygenCompleted::from_collecting_with_aggregate_key(
+                    collecting,
+                    "agg-pk".into(),
+                    vec![],
+                    vec![],
+                    BTreeMap::new(),
+                    "roster".into(),
+                ),
+            );
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .update_keygen_status(&mut conn, &self.session_id, &completed, now)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn register_keygen_participant_enforces_every_context_and_idempotency_check() {
+        let pool = setup_pool().await;
+        let store = SessionStore;
+        let now = OffsetDateTime::now_utc();
+        let fx = SessionFixture::new(600, Some(7));
+
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .reserve_keygen(&mut conn, &fx.reserve_req, EnclaveId::new(1), now)
+                .await
+                .unwrap();
+            let secret = store
+                .initialize_keygen(&mut conn, &fx.session_id, &fx.init_req, now)
+                .await
+                .unwrap();
+            assert_eq!(secret, "secret-abc");
+        }
+        assert_eq!(
+            store
+                .get_keygen_max_signing_sessions(&pool, &fx.session_id)
+                .await
+                .unwrap(),
+            Some(7)
+        );
+
+        let reg1 = fx.reg_request(
+            &fx.u1,
+            &fx.u1_slot_sk,
+            &fx.u1_pk,
+            &fx.u1_auth_pk,
+            true,
+            "aabb",
+        );
+
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            // Expired session rejected (expires_at <= now)
+            let expired_at =
+                OffsetDateTime::from_unix_timestamp(now.unix_timestamp() + 600).unwrap();
+            assert!(store
+                .register_keygen_participant_with_encrypted_data(
+                    &mut conn,
+                    &fx.session_id,
+                    &reg1,
+                    EnclaveId::new(1),
+                    1,
+                    "sess-1",
+                    "aabb",
+                    expired_at,
+                )
+                .await
+                .is_err());
+
+            // Wrong request.keygen_session_id with expected user_id rejected
+            let mut bad_sid = reg1.clone();
+            bad_sid.keygen_session_id = SessionId::new_v7();
+            assert!(store
+                .register_keygen_participant_with_encrypted_data(
+                    &mut conn,
+                    &fx.session_id,
+                    &bad_sid,
+                    EnclaveId::new(1),
+                    1,
+                    "sess-1",
+                    "aabb",
+                    now,
+                )
+                .await
+                .is_err());
+
+            // Unexpected user_id with matching keygen_session_id rejected
+            let mut bad_user = reg1.clone();
+            bad_user.user_id = UserId::new_v7();
+            assert!(store
+                .register_keygen_participant_with_encrypted_data(
+                    &mut conn,
+                    &fx.session_id,
+                    &bad_user,
+                    EnclaveId::new(1),
+                    1,
+                    "sess-1",
+                    "aabb",
+                    now,
+                )
+                .await
+                .is_err());
+
+            // context.user_id != request.user_id (both expected, valid sig for u1, request says u2)
+            let mut swapped_user = reg1.clone();
+            swapped_user.user_id = fx.u2.clone();
+            assert!(store
+                .register_keygen_participant_with_encrypted_data(
+                    &mut conn,
+                    &fx.session_id,
+                    &swapped_user,
+                    EnclaveId::new(1),
+                    1,
+                    "sess-1",
+                    "aabb",
+                    now,
+                )
+                .await
+                .is_err());
+
+            // context.enclave_id != enclave_id
+            assert!(store
+                .register_keygen_participant_with_encrypted_data(
+                    &mut conn,
+                    &fx.session_id,
+                    &reg1,
+                    EnclaveId::new(2),
+                    1,
+                    "sess-1",
+                    "aabb",
+                    now,
+                )
+                .await
+                .is_err());
+
+            // context.enclave_key_epoch != enclave_key_epoch
+            assert!(store
+                .register_keygen_participant_with_encrypted_data(
+                    &mut conn,
+                    &fx.session_id,
+                    &reg1,
+                    EnclaveId::new(1),
+                    99,
+                    "sess-1",
+                    "aabb",
+                    now,
+                )
+                .await
+                .is_err());
+
+            // context.public_key != request.public_key
+            let mut bad_pk = reg1.clone();
+            bad_pk.public_key = vec![0xFF; 33];
+            assert!(store
+                .register_keygen_participant_with_encrypted_data(
+                    &mut conn,
+                    &fx.session_id,
+                    &bad_pk,
+                    EnclaveId::new(1),
+                    1,
+                    "sess-1",
+                    "aabb",
+                    now,
+                )
+                .await
+                .is_err());
+
+            // context.auth_pubkey != request.auth_pubkey
+            let mut bad_auth = reg1.clone();
+            bad_auth.auth_pubkey = vec![0xEE; 33];
+            assert!(store
+                .register_keygen_participant_with_encrypted_data(
+                    &mut conn,
+                    &fx.session_id,
+                    &bad_auth,
+                    EnclaveId::new(1),
+                    1,
+                    "sess-1",
+                    "aabb",
+                    now,
+                )
+                .await
+                .is_err());
+
+            // context.require_signing_approval != request.require_signing_approval
+            let mut bad_approval = reg1.clone();
+            bad_approval.require_signing_approval = !reg1.require_signing_approval;
+            assert!(store
+                .register_keygen_participant_with_encrypted_data(
+                    &mut conn,
+                    &fx.session_id,
+                    &bad_approval,
+                    EnclaveId::new(1),
+                    1,
+                    "sess-1",
+                    "aabb",
+                    now,
+                )
+                .await
+                .is_err());
+
+            // Valid first registration succeeds and returns 1
+            assert_eq!(
+                store
+                    .register_keygen_participant_with_encrypted_data(
+                        &mut conn,
+                        &fx.session_id,
+                        &reg1,
+                        EnclaveId::new(1),
+                        1,
+                        "sess-1",
+                        "aabb",
+                        now,
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+
+            // Exact idempotent retry succeeds
+            assert_eq!(
+                store
+                    .register_keygen_participant_with_encrypted_data(
+                        &mut conn,
+                        &fx.session_id,
+                        &reg1,
+                        EnclaveId::new(1),
+                        1,
+                        "sess-1",
+                        "aabb",
+                        now,
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+
+            // Idempotency mismatch 1: different session_encrypted_data only
+            assert!(store
+                .register_keygen_participant_with_encrypted_data(
+                    &mut conn,
+                    &fx.session_id,
+                    &reg1,
+                    EnclaveId::new(1),
+                    1,
+                    "different-sess",
+                    "aabb",
+                    now,
+                )
+                .await
+                .is_err());
+
+            // Idempotency mismatch 2: different stored ciphertext only
+            sqlx::query("UPDATE user_keys SET encrypted_private_key = X'0000' WHERE user_id = ?")
+                .bind(&fx.u1)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            assert!(store
+                .register_keygen_participant_with_encrypted_data(
+                    &mut conn,
+                    &fx.session_id,
+                    &reg1,
+                    EnclaveId::new(1),
+                    1,
+                    "sess-1",
+                    "aabb",
+                    now,
+                )
+                .await
+                .is_err());
+
+            // Restore ciphertext, tamper stored registration_authorization only
+            sqlx::query("UPDATE user_keys SET encrypted_private_key = X'AABB' WHERE user_id = ?")
+                .bind(&fx.u1)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE keygen_participants SET registration_authorization = 'tampered' WHERE user_id = ?",
+            )
+            .bind(&fx.u1)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            assert!(store
+                .register_keygen_participant_with_encrypted_data(
+                    &mut conn,
+                    &fx.session_id,
+                    &reg1,
+                    EnclaveId::new(1),
+                    1,
+                    "sess-1",
+                    "aabb",
+                    now,
+                )
+                .await
+                .is_err());
+
+            // Register second participant -> returns 2
+            let reg2 = fx.reg_request(
+                &fx.u2,
+                &fx.u2_slot_sk,
+                &fx.u2_pk,
+                &fx.u2_auth_pk,
+                false,
+                "ccdd",
+            );
+            assert_eq!(
+                store
+                    .register_keygen_participant_with_encrypted_data(
+                        &mut conn,
+                        &fx.session_id,
+                        &reg2,
+                        EnclaveId::new(1),
+                        1,
+                        "sess-2",
+                        "ccdd",
+                        now,
+                    )
+                    .await
+                    .unwrap(),
+                2
+            );
+        }
+
+        assert_eq!(
+            store
+                .get_keygen_participant_count(&pool, &fx.session_id)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .get_participant_auth_pubkey(&pool, &fx.u1, &fx.session_id)
+                .await
+                .unwrap(),
+            fx.u1_auth_pk
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_approvals_cursors_restoration_stats_and_listing() {
+        let pool = setup_pool().await;
+        let store = SessionStore;
+        let now = OffsetDateTime::now_utc();
+        let now_u64 = now.unix_timestamp() as u64;
+
+        // 1 completed keygen (with u1 requiring approval) + 2 active keygens for stats arithmetic
+        let fx_completed = SessionFixture::new(600, Some(5));
+        fx_completed
+            .create_completed_keygen(&store, &pool, now, true)
+            .await;
+
+        let fx_active1 = SessionFixture::new(600, None);
+        let fx_active2 = SessionFixture::new(600, None);
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            for fx in [&fx_active1, &fx_active2] {
+                store
+                    .reserve_keygen(&mut conn, &fx.reserve_req, EnclaveId::new(1), now)
+                    .await
+                    .unwrap();
+                store
+                    .initialize_keygen(&mut conn, &fx.session_id, &fx.init_req, now)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        // Create signing session: mismatched timeout_secs rejected first
+        let s1 = SessionId::new_v7();
+        let mut bad_timeout = fx_completed.signing_request(s1.clone(), 600);
+        bad_timeout.timeout_secs = 601;
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            assert!(store
+                .create_signing(&mut conn, &bad_timeout, now)
+                .await
+                .is_err());
+
+            let good_s1 = fx_completed.signing_request(s1.clone(), 600);
+            store
+                .create_signing(&mut conn, &good_s1, now)
+                .await
+                .unwrap();
+
+            let s2 = SessionId::new_v7();
+            let good_s2 = fx_completed.signing_request(s2, 600);
+            store
+                .create_signing(&mut conn, &good_s2, now)
+                .await
+                .unwrap();
+        }
+
+        // Stats: 3 keygen (2 active) + 2 signing (2 active) -> total=5, active=4 (kills + -> *, -)
+        // Add a third active keygen so active_keygen=3, active_signing=2 -> 3+2=5 vs 3*2=6, 3-2=1!
+        let fx_active3 = SessionFixture::new(600, None);
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .reserve_keygen(&mut conn, &fx_active3.reserve_req, EnclaveId::new(1), now)
+                .await
+                .unwrap();
+            store
+                .initialize_keygen(&mut conn, &fx_active3.session_id, &fx_active3.init_req, now)
+                .await
+                .unwrap();
+        }
+        let stats = store.get_stats(&pool, ":memory:").await.unwrap();
+        assert_eq!(stats.total_keygen_sessions, 4);
+        assert_eq!(stats.total_signing_sessions, 2);
+        assert_eq!(stats.total_sessions, 6);
+        assert_eq!(stats.active_keygen_sessions, 3);
+        assert_eq!(stats.active_signing_sessions, 2);
+        assert_eq!(stats.active_sessions, 5);
+
+        assert_eq!(
+            store
+                .count_signing_for_keygen(&pool, &fx_completed.session_id)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .get_signing_participant_count(&pool, &s1)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store.get_keygen_id_from_signing(&pool, &s1).await.unwrap(),
+            Some(fx_completed.session_id.clone())
+        );
+
+        // Approvals: get_participants_requiring_approval, approve_signing, get_signing_session_approvals
+        let req_approval = store
+            .get_participants_requiring_approval(&pool, &fx_completed.session_id)
+            .await
+            .unwrap();
+        assert_eq!(req_approval, vec![fx_completed.u1.clone()]);
+
+        let SigningSessionStatus::CollectingParticipants(collecting_s1) =
+            store.get_signing_by_id(&pool, &s1).await.unwrap().unwrap()
+        else {
+            panic!("expected collecting signing session");
+        };
+        let batch = crate::session::signing::enclave_batch_items(&collecting_s1.batch_items);
+        let approval = ParticipantApproval::sign(
+            &fx_completed.u1_auth_sk,
+            fx_completed.u1.clone(),
+            &fx_completed.session_id,
+            &s1,
+            now_u64,
+            &batch,
+        )
+        .unwrap();
+
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            // Expired timestamp rejected (expires_at <= now)
+            let expired_now =
+                OffsetDateTime::from_unix_timestamp(now.unix_timestamp() + 600).unwrap();
+            assert!(store
+                .approve_signing(&mut conn, &s1, &fx_completed.u1, &approval, expired_now)
+                .await
+                .is_err());
+            // Mismatched path user_id rejected
+            assert!(store
+                .approve_signing(&mut conn, &s1, &fx_completed.u2, &approval, now)
+                .await
+                .is_err());
+            // Valid approval succeeds
+            store
+                .approve_signing(&mut conn, &s1, &fx_completed.u1, &approval, now)
+                .await
+                .unwrap();
+        }
+        let approvals = store
+            .get_signing_session_approvals(&pool, &s1)
+            .await
+            .unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].user_id, fx_completed.u1);
+
+        let reloaded = store.get_signing_by_id(&pool, &s1).await.unwrap().unwrap();
+        let SigningSessionStatus::CollectingParticipants(reloaded_collecting) = reloaded else {
+            panic!("expected collecting");
+        };
+        assert_eq!(
+            reloaded_collecting.approved_participants,
+            vec![fx_completed.u1.clone()]
+        );
+
+        // Cursors, lists, active signing for enclave, update_signing_status, reset_signing_to_collecting
+        assert!(!store
+            .get_processable_keygen_cursor(
+                &pool,
+                &[KeygenStatusKind::CollectingParticipants],
+                10,
+                None,
+                5,
+                3,
+            )
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!store
+            .get_processable_signing_cursor(
+                &pool,
+                &[SigningStatusKind::CollectingParticipants],
+                10,
+                None,
+                5,
+                3,
+            )
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!store.list_keygen(&pool, Some(10)).await.unwrap().is_empty());
+        assert!(!store
+            .list_signing(&pool, Some(10))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!store
+            .get_active_signing_for_enclave(&pool, 1)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let init_status = SigningSessionStatus::InitializingSession(
+            SigningInitializingSession::from(reloaded_collecting),
+        );
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .update_signing_status(&mut conn, &s1, &init_status, now)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            store.get_signing_by_id(&pool, &s1).await.unwrap().unwrap(),
+            SigningSessionStatus::InitializingSession(_)
+        ));
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .reset_signing_to_collecting(&mut conn, &s1, now)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            store.get_signing_by_id(&pool, &s1).await.unwrap().unwrap(),
+            SigningSessionStatus::CollectingParticipants(_)
+        ));
+
+        // Restoration query and failure recording
+        assert_eq!(
+            store
+                .get_restorable_keygen_for_enclave(&pool, 1)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .record_keygen_restoration_failure(&mut conn, &fx_completed.session_id, 1, now)
+                .await
+                .unwrap();
+        }
+        assert!(store
+            .get_restorable_keygen_for_enclave(&pool, 1)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleanup_methods_return_exact_counts_and_log_only_when_rows_deleted() {
+        struct ModuleDebugCounter {
+            target: &'static str,
+            count: Arc<AtomicUsize>,
+        }
+        impl tracing::Subscriber for ModuleDebugCounter {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::DEBUG
+                    && event.metadata().target() == self.target
+                {
+                    self.count.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let pool = setup_pool().await;
+        let store = SessionStore;
+        let now = OffsetDateTime::now_utc();
+        let debug_count = Arc::new(AtomicUsize::new(0));
+        let _guard = tracing::subscriber::set_default(ModuleDebugCounter {
+            target: module_path!().trim_end_matches("::tests"),
+            count: debug_count.clone(),
+        });
+
+        // 0-row cleanups return 0 and emit 0 debug logs
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            debug_count.store(0, Ordering::SeqCst);
+            assert_eq!(
+                store.cleanup_expired_keygen(&mut conn, now).await.unwrap(),
+                0
+            );
+            assert_eq!(
+                store
+                    .cleanup_old_completed_keygen(&mut conn, 1, now)
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                store.cleanup_expired_signing(&mut conn, now).await.unwrap(),
+                0
+            );
+            assert_eq!(
+                store
+                    .cleanup_old_completed_signing(&mut conn, 1, now)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(debug_count.load(Ordering::SeqCst), 0);
+
+        // Create 2 expired keygen sessions (timeout=60s, clean at now + 120s)
+        let exp_kg1 = SessionFixture::new(60, None);
+        let exp_kg2 = SessionFixture::new(60, None);
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .reserve_keygen(&mut conn, &exp_kg1.reserve_req, EnclaveId::new(1), now)
+                .await
+                .unwrap();
+            store
+                .reserve_keygen(&mut conn, &exp_kg2.reserve_req, EnclaveId::new(1), now)
+                .await
+                .unwrap();
+            let future_now =
+                OffsetDateTime::from_unix_timestamp(now.unix_timestamp() + 120).unwrap();
+            debug_count.store(0, Ordering::SeqCst);
+            assert_eq!(
+                store
+                    .cleanup_expired_keygen(&mut conn, future_now)
+                    .await
+                    .unwrap(),
+                2
+            );
+        }
+        assert_eq!(debug_count.swap(0, Ordering::SeqCst), 1);
+
+        // Create 2 completed keygen sessions and clean old completed after 2 hours (retention=1h)
+        let old_kg1 = SessionFixture::new(7200, None);
+        let old_kg2 = SessionFixture::new(7200, None);
+        old_kg1
+            .create_completed_keygen(&store, &pool, now, false)
+            .await;
+        old_kg2
+            .create_completed_keygen(&store, &pool, now, false)
+            .await;
+
+        // Also create 2 expired signing sessions + 2 completed signing sessions under old_kg1
+        let exp_s1 = SessionId::new_v7();
+        let exp_s2 = SessionId::new_v7();
+        let old_s1 = SessionId::new_v7();
+        let old_s2 = SessionId::new_v7();
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            for sid in [&exp_s1, &exp_s2] {
+                let req = old_kg1.signing_request(sid.clone(), 60);
+                store.create_signing(&mut conn, &req, now).await.unwrap();
+            }
+            for sid in [&old_s1, &old_s2] {
+                let req = old_kg1.signing_request(sid.clone(), 7200);
+                store.create_signing(&mut conn, &req, now).await.unwrap();
+                sqlx::query(
+                    "UPDATE signing_sessions SET status_name = 'completed', completed_at = ? WHERE signing_session_id = ?",
+                )
+                .bind(now.unix_timestamp())
+                .bind(sid)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            }
+
+            let plus_120s =
+                OffsetDateTime::from_unix_timestamp(now.unix_timestamp() + 120).unwrap();
+            debug_count.store(0, Ordering::SeqCst);
+            assert_eq!(
+                store
+                    .cleanup_expired_signing(&mut conn, plus_120s)
+                    .await
+                    .unwrap(),
+                2
+            );
+            assert_eq!(debug_count.swap(0, Ordering::SeqCst), 1);
+
+            let plus_2h = OffsetDateTime::from_unix_timestamp(now.unix_timestamp() + 7200).unwrap();
+            debug_count.store(0, Ordering::SeqCst);
+            assert_eq!(
+                store
+                    .cleanup_old_completed_signing(&mut conn, 1, plus_2h)
+                    .await
+                    .unwrap(),
+                2
+            );
+            assert_eq!(debug_count.swap(0, Ordering::SeqCst), 1);
+
+            debug_count.store(0, Ordering::SeqCst);
+            assert_eq!(
+                store
+                    .cleanup_old_completed_keygen(&mut conn, 1, plus_2h)
+                    .await
+                    .unwrap(),
+                2
+            );
+            assert_eq!(debug_count.swap(0, Ordering::SeqCst), 1);
+        }
     }
 }

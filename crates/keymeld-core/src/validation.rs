@@ -376,5 +376,144 @@ mod adaptor_validation_tests {
         assert!(
             validate_decrypted_adaptor_configs(&[AdaptorConfig::single(invalid_point)]).is_err()
         );
+
+        // Point hint validation: length == 33 and prefix 0x02 or 0x03.
+        let mut p02 = vec![0x02u8; 33];
+        p02[1] = 0x11;
+        let mut p03 = vec![0x03u8; 33];
+        p03[1] = 0x11;
+        let p04 = vec![0x04u8; 33];
+        let short_pt = vec![0x02u8; 32];
+        validate_decrypted_adaptor_configs(&[
+            AdaptorConfig::single(point()).with_hints(vec![AdaptorHint::Point(p02)])
+        ])
+        .unwrap();
+        validate_decrypted_adaptor_configs(&[
+            AdaptorConfig::single(point()).with_hints(vec![AdaptorHint::Point(p03)])
+        ])
+        .unwrap();
+        assert!(validate_decrypted_adaptor_configs(&[
+            AdaptorConfig::single(point()).with_hints(vec![AdaptorHint::Point(p04)])
+        ])
+        .is_err());
+        assert!(validate_decrypted_adaptor_configs(&[
+            AdaptorConfig::single(point()).with_hints(vec![AdaptorHint::Point(short_pt)])
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn validator_helpers_and_crypto_wrappers_work_and_enforce_bounds() {
+        assert!(Validator::validate_non_empty_string("ok", "field").is_ok());
+        assert!(Validator::validate_non_empty_string("", "field").is_err());
+
+        assert!(Validator::validate_vec_length(&[1, 2], Some(2), Some(2), "v").is_ok());
+        assert!(Validator::validate_vec_length(&[1, 2, 3], Some(2), None, "v").is_ok());
+        assert!(Validator::validate_vec_length(&[1], Some(2), None, "v").is_err());
+        assert!(Validator::validate_vec_length(&[1], None, Some(2), "v").is_ok());
+        assert!(Validator::validate_vec_length(&[1, 2, 3], None, Some(2), "v").is_err());
+
+        assert!(Validator::validate_timeout_range(None).is_ok());
+        assert!(Validator::validate_timeout_range(Some(0)).is_err());
+        assert!(Validator::validate_timeout_range(Some(1)).is_ok());
+        assert!(Validator::validate_timeout_range(Some(86400)).is_ok());
+        assert!(Validator::validate_timeout_range(Some(86401)).is_err());
+
+        let s1 = generate_session_secret().unwrap();
+        let s2 = generate_session_secret().unwrap();
+        assert_eq!(s1.len(), 64);
+        assert_ne!(s1, s2);
+        let parsed = SessionSecret::from_hex(&s1).unwrap();
+
+        let hash = SecureCrypto::hash_encrypted_secret("enc-secret");
+        assert!(validate_encrypted_session_secret("enc-secret", &hash).is_ok());
+        assert!(validate_encrypted_session_secret("wrong", &hash).is_err());
+
+        let sig_bytes = vec![10u8, 20, 30, 40];
+        let enc_sig = parsed
+            .encrypt_signature(&sig_bytes)
+            .unwrap()
+            .to_hex()
+            .unwrap();
+        assert_eq!(
+            decrypt_signature_with_secret(&enc_sig, &s1).unwrap(),
+            sig_bytes
+        );
+
+        let sk = secp256k1::SecretKey::from_byte_array([21; 32]).unwrap();
+        let pk = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &sk);
+        let now = crate::request_auth::now_timestamp_secs().unwrap();
+        let proof = crate::request_auth::RequestAuth::sign(
+            crate::request_auth::AuthKind::Session,
+            "sess-abc",
+            "",
+            &sk,
+            now,
+            [9; 16],
+        );
+        validate_session_signature("sess-abc", &proof.to_header(), &pk.serialize()).unwrap();
+        assert!(
+            validate_session_signature("other-sess", &proof.to_header(), &pk.serialize()).is_err()
+        );
+
+        let enc_msg = parsed
+            .encrypt_message("hello-world")
+            .unwrap()
+            .to_hex()
+            .unwrap();
+        assert_eq!(
+            decrypt_message_with_secret(&enc_msg, &s1).unwrap(),
+            "hello-world"
+        );
+
+        let enc_session = encrypt_session_data("session-text", &s1).unwrap();
+        assert_eq!(
+            decrypt_session_data(&enc_session, &s1).unwrap(),
+            "session-text"
+        );
+
+        let enc_json = encrypt_session_data_json("json-msg", &s1).unwrap();
+        let enc_data: EncryptedData = serde_json::from_str(&enc_json).unwrap();
+        assert_eq!(parsed.decrypt_message(&enc_data).unwrap(), "json-msg");
+
+        let structured = vec![7u32, 8, 9];
+        let enc_struct =
+            encrypt_structured_data_with_session_key(&structured, &s1, "custom_ctx").unwrap();
+        let dec_struct: Vec<u32> =
+            decrypt_structured_data_with_session_key(&enc_struct, &s1, "custom_ctx").unwrap();
+        assert_eq!(dec_struct, structured);
+
+        let (enclave_sk, enclave_pk) = SecureCrypto::generate_enclave_keypair().unwrap();
+        let enc_enclave = encrypt_structured_data_with_enclave_key(
+            &structured,
+            &hex::encode(enclave_pk.serialize()),
+        )
+        .unwrap();
+        let dec_enclave: Vec<u32> =
+            decrypt_structured_data_with_enclave_key(&enc_enclave, &enclave_sk).unwrap();
+        assert_eq!(dec_enclave, structured);
+
+        let adaptor_id = Uuid::now_v7();
+        let mut map = BTreeMap::new();
+        map.insert(
+            adaptor_id,
+            AdaptorSignatureResult {
+                adaptor_id,
+                adaptor_type: AdaptorType::Single,
+                signature_scalar: vec![1; 32],
+                nonce_point: vec![2; 33],
+                adaptor_points: vec![vec![3; 33]],
+                hints: None,
+                aggregate_adaptor_point: vec![4; 33],
+            },
+        );
+        let enc_adaptor_sigs = parsed
+            .encrypt(&serde_json::to_vec(&map).unwrap(), "adaptor_signatures")
+            .unwrap()
+            .to_hex()
+            .unwrap();
+        let dec_map = decrypt_adaptor_signatures_with_secret(&enc_adaptor_sigs, &s1).unwrap();
+        assert_eq!(dec_map.len(), 1);
+        assert_eq!(dec_map[&adaptor_id].signature_scalar, vec![1; 32]);
     }
 }

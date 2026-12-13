@@ -38,6 +38,8 @@ mod tests {
         let disabled = EscrowCapabilities::for_service(false);
         assert!(enabled.require_escrow().is_ok());
         assert!(disabled.require_escrow().is_err());
+        assert!(enabled.intersection(enabled).require_escrow().is_ok());
         assert!(enabled.intersection(disabled).require_escrow().is_err());
+        assert!(disabled.intersection(enabled).require_escrow().is_err());
     }
 }

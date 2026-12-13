@@ -1704,4 +1704,371 @@ mod escrow_capability_tests {
         assert!(err.contains("already configured"), "{err}");
         assert_eq!(operator.confidential_key_epoch(), initial_epoch);
     }
+
+    #[tokio::test]
+    async fn operator_system_commands_extractors_configure_and_drop_zeroize() {
+        use axum::{body::Bytes, http::StatusCode, routing::post, Json, Router};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use keymeld_core::authorization::{
+            EnclaveRecipientAuthorization, SessionAuthorizationManifest, SignedSessionManifest,
+        };
+        use keymeld_core::protocol::DistributeParticipantPublicKeysBatchCommand;
+        use secp256k1::{PublicKey, Secp256k1, SecretKey};
+        use serde_json::{json, Value};
+
+        let pubkey = |b: u8| {
+            PublicKey::from_secret_key(
+                &Secp256k1::new(),
+                &SecretKey::from_byte_array([b; 32]).unwrap(),
+            )
+            .serialize()
+            .to_vec()
+        };
+
+        // 1. confidential_key_epoch reflects stored value (not hardcoded 1).
+        let operator = EnclaveOperator::new(EnclaveId::new(1)).unwrap();
+        operator.key_epoch.store(7, Ordering::Relaxed);
+        assert_eq!(operator.confidential_key_epoch(), 7);
+
+        // 2. DescribeEscrowVerifiers requires confidential == true.
+        assert!(operator
+            .handle_system_command(SystemCommand::DescribeEscrowVerifiers, false)
+            .await
+            .is_err());
+        let verifiers_out = operator
+            .handle_system_command(SystemCommand::DescribeEscrowVerifiers, true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            verifiers_out,
+            EnclaveOutcome::System(SystemOutcome::EscrowVerifiers(_))
+        ));
+
+        // 3. handle_get_attestation checks nonce.len() == 32.
+        let err_short = operator
+            .handle_get_attestation(&[0u8; 31])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_short.contains("32-byte challenge"), "{err_short}");
+        let err_mgr = operator
+            .handle_get_attestation(&[0u8; 32])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_mgr.contains("Attestation manager not available"),
+            "{err_mgr}"
+        );
+
+        // 4. CheckKeygenSession enforces Completed status, matching session id, and matching
+        //    recipient_authorization.
+        let session_id = SessionId::new_v7();
+        let user_id = keymeld_core::UserId::new_v7();
+        let manifest = SignedSessionManifest::sign(
+            SessionAuthorizationManifest {
+                keygen_session_id: session_id.clone(),
+                coordinator_user_id: user_id.clone(),
+                creator_pubkey: pubkey(3),
+                signing_pubkey: pubkey(4),
+                session_public_key: pubkey(5),
+                participant_verifiers: BTreeMap::from([(user_id.clone(), pubkey(6))]),
+                timeout_secs: 300,
+                max_signing_sessions: Some(5),
+                encrypted_taproot_tweak: "aa".into(),
+                subset_definitions: vec![],
+                deposit_scope: None,
+            },
+            &[3; 32],
+        )
+        .unwrap();
+        let rec_auth = EnclaveRecipientAuthorization::sign(
+            &manifest,
+            BTreeMap::from([(user_id.clone(), EnclaveId::new(1))]),
+            BTreeMap::from([(EnclaveId::new(1), pubkey(2))]),
+            &[3; 32],
+        )
+        .unwrap();
+
+        let make_completed_session =
+            |sid: SessionId, with_rec_auth: Option<EnclaveRecipientAuthorization>| {
+                let mut proc = crate::musig::MusigProcessor::new(
+                    &sid,
+                    keymeld_core::protocol::TaprootTweak::None,
+                    Some(1),
+                    vec![user_id.clone()],
+                );
+                let pk = musig2::secp256k1::SecretKey::from_byte_array([9; 32])
+                    .unwrap()
+                    .public_key(musig2::secp256k1::SECP256K1);
+                proc.add_participant(user_id.clone(), pk).unwrap();
+                proc.create_key_aggregation_context(&sid).unwrap();
+                let reg_auth = keymeld_core::authorization::RegistrationAuthorization::sign(
+                    &[6; 32],
+                    keymeld_core::authorization::RegistrationContext {
+                        keygen_session_id: sid.clone(),
+                        manifest_hash: manifest.digest().unwrap(),
+                        user_id: user_id.clone(),
+                        enclave_id: EnclaveId::new(1),
+                        enclave_key_epoch: 1,
+                        public_key: pk.serialize().to_vec(),
+                        auth_pubkey: pubkey(7),
+                        require_signing_approval: false,
+                    },
+                    "aabb",
+                )
+                .unwrap();
+                proc.session_metadata.authorization_manifest = Some(manifest.clone());
+                proc.session_metadata
+                    .registrations
+                    .insert(user_id.clone(), reg_auth);
+
+                let completed = crate::operations::states::keygen::Completed::new(
+                    sid.clone(),
+                    keymeld_core::SessionSecret::new_random(),
+                    None,
+                    SystemTime::now(),
+                    vec![],
+                    vec![],
+                    proc,
+                );
+                let mut session_ctx = SessionContext::new_keygen(sid);
+                if let SessionContext::Keygen(ref mut kg_ctx) = session_ctx {
+                    kg_ctx.session_secret = Some(keymeld_core::SessionSecret::new_random());
+                    kg_ctx.recipient_authorization = with_rec_auth.map(Box::new);
+                    kg_ctx
+                        .session_enclave_public_keys
+                        .insert(EnclaveId::new(1), hex::encode(pubkey(2)));
+                }
+                ContextAwareSession::new(
+                    OperatorStatus::Keygen(KeygenStatus::Completed(completed)),
+                    session_ctx,
+                    operator.context.clone(),
+                )
+            };
+
+        // 4a. Non-completed status with matching recipient_authorization -> Err.
+        let mut init_session_ctx = SessionContext::new_keygen(session_id.clone());
+        if let SessionContext::Keygen(ref mut init_ctx) = init_session_ctx {
+            init_ctx.recipient_authorization = Some(Box::new(rec_auth.clone()));
+        }
+        operator.sessions.insert(
+            session_id.clone(),
+            ContextAwareSession::new(
+                OperatorStatus::Keygen(KeygenStatus::Initialized(KeygenInitialized::new(
+                    session_id.clone(),
+                ))),
+                init_session_ctx,
+                operator.context.clone(),
+            ),
+        );
+        assert!(operator
+            .handle_system_command(
+                SystemCommand::CheckKeygenSession {
+                    keygen_session_id: session_id.clone(),
+                    recipient_authorization: Box::new(rec_auth.clone()),
+                },
+                true,
+            )
+            .await
+            .is_err());
+
+        // 4b. Completed status with mismatched recipient_authorization.keygen_session_id -> Err.
+        let mut wrong_sid_auth = rec_auth.clone();
+        wrong_sid_auth.keygen_session_id = SessionId::new_v7();
+        operator.sessions.insert(
+            session_id.clone(),
+            make_completed_session(session_id.clone(), Some(wrong_sid_auth.clone())),
+        );
+        assert!(operator
+            .handle_system_command(
+                SystemCommand::CheckKeygenSession {
+                    keygen_session_id: session_id.clone(),
+                    recipient_authorization: Box::new(wrong_sid_auth),
+                },
+                true,
+            )
+            .await
+            .is_err());
+
+        // 4c. Completed status with missing context.recipient_authorization -> Err.
+        operator.sessions.insert(
+            session_id.clone(),
+            make_completed_session(session_id.clone(), None),
+        );
+        assert!(operator
+            .handle_system_command(
+                SystemCommand::CheckKeygenSession {
+                    keygen_session_id: session_id.clone(),
+                    recipient_authorization: Box::new(rec_auth.clone()),
+                },
+                true,
+            )
+            .await
+            .is_err());
+
+        // 4d. Completed status with matching recipient_authorization -> Ok(true).
+        operator.sessions.insert(
+            session_id.clone(),
+            make_completed_session(session_id.clone(), Some(rec_auth.clone())),
+        );
+        let present = operator
+            .handle_system_command(
+                SystemCommand::CheckKeygenSession {
+                    keygen_session_id: session_id.clone(),
+                    recipient_authorization: Box::new(rec_auth),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            present,
+            EnclaveOutcome::System(SystemOutcome::KeygenSessionPresent(true))
+        ));
+
+        // 5. extract_keygen_response returns AggregatePublicKey for Completed status,
+        //    and extract_keygen_init_response returns KeygenInitialized for Keygen context.
+        operator.context.write().unwrap().private_key = vec![2; 32];
+        let sess_ref = operator.sessions.get(&session_id).unwrap();
+        let dist_outcome = operator
+            .extract_keygen_response(
+                &sess_ref,
+                &KeygenCommand::DistributeParticipantPublicKeysBatch(
+                    DistributeParticipantPublicKeysBatchCommand {
+                        keygen_session_id: session_id.clone(),
+                        participants_public_keys: vec![],
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            dist_outcome,
+            EnclaveOutcome::Musig(MusigOutcome::Keygen(KeygenOutcome::AggregatePublicKey(_)))
+        ));
+        let OperatorStatus::Keygen(ref kg_status) = sess_ref.status else {
+            panic!("expected keygen status");
+        };
+        let init_outcome =
+            EnclaveOperator::extract_keygen_init_response(kg_status, &sess_ref.session_context)
+                .unwrap();
+        match init_outcome {
+            KeygenOutcome::KeygenInitialized(resp) => {
+                assert_eq!(resp.encrypted_session_secrets.len(), 1);
+            }
+            other => panic!("expected KeygenInitialized, got {other:?}"),
+        }
+        drop(sess_ref);
+
+        // 6. handle_configure updates epoch when new_epoch != current_epoch and handles empty
+        //    public_key safely; with KMS mock, newly_generated reflects !provided_keys.
+        let op_no_kms = EnclaveOperator::new(EnclaveId::new(1)).unwrap();
+        assert!(op_no_kms
+            .handle_configure(ConfigureCommand {
+                enclave_id: EnclaveId::new(1),
+                key_epoch: Some(9),
+                kms_endpoint: None,
+                kms_key_id: None,
+                encrypted_dek: None,
+                encrypted_private_key: None,
+            })
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(op_no_kms.confidential_key_epoch(), 9);
+
+        async fn dev_kms_mock(_body: Bytes) -> (StatusCode, Json<Value>) {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "KeyId": "alias/test",
+                    "CiphertextBlob": STANDARD.encode(b"sealed-dek"),
+                    "Plaintext": STANDARD.encode([0x33u8; 32]),
+                })),
+            )
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/", post(dev_kms_mock)))
+                .await
+                .unwrap();
+        });
+
+        struct EnvGuard(Vec<(&'static str, Option<String>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _env_guard = EnvGuard(vec![
+            ("AWS_ACCESS_KEY_ID", std::env::var("AWS_ACCESS_KEY_ID").ok()),
+            (
+                "AWS_SECRET_ACCESS_KEY",
+                std::env::var("AWS_SECRET_ACCESS_KEY").ok(),
+            ),
+            (
+                "AWS_DEFAULT_REGION",
+                std::env::var("AWS_DEFAULT_REGION").ok(),
+            ),
+            (
+                "AWS_EC2_METADATA_DISABLED",
+                std::env::var("AWS_EC2_METADATA_DISABLED").ok(),
+            ),
+        ]);
+        std::env::set_var("AWS_ACCESS_KEY_ID", "test");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
+        std::env::set_var("AWS_DEFAULT_REGION", "us-west-2");
+        std::env::set_var("AWS_EC2_METADATA_DISABLED", "true");
+
+        let mut op_gen = EnclaveOperator::new(EnclaveId::new(1)).unwrap();
+        op_gen.development_mode = true;
+        let gen_resp = op_gen
+            .handle_configure(ConfigureCommand {
+                enclave_id: EnclaveId::new(1),
+                key_epoch: Some(1),
+                kms_endpoint: Some(format!("http://{addr}")),
+                kms_key_id: Some("alias/test".into()),
+                encrypted_dek: None,
+                encrypted_private_key: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(gen_resp.newly_generated);
+
+        let mut op_restore = EnclaveOperator::new(EnclaveId::new(1)).unwrap();
+        op_restore.development_mode = true;
+        let restore_resp = op_restore
+            .handle_configure(ConfigureCommand {
+                enclave_id: EnclaveId::new(1),
+                key_epoch: Some(2),
+                kms_endpoint: Some(format!("http://{addr}")),
+                kms_key_id: Some("alias/test".into()),
+                encrypted_dek: Some(gen_resp.encrypted_dek),
+                encrypted_private_key: Some(gen_resp.encrypted_private_key),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!restore_resp.newly_generated);
+        server.abort();
+
+        // 7. Drop zeroizes private_key and master_dek in shared Arc<RwLock<...>>.
+        let op_drop = EnclaveOperator::new(EnclaveId::new(1)).unwrap();
+        *op_drop.private_key.write().unwrap() = vec![0x99; 32];
+        *op_drop.master_dek.write().unwrap() = Some([0x77; 32]);
+        let priv_arc = op_drop.private_key.clone();
+        let dek_arc = op_drop.master_dek.clone();
+        drop(op_drop);
+        assert!(priv_arc.read().unwrap().iter().all(|&b| b == 0));
+        assert_ne!(priv_arc.read().unwrap().as_slice(), &[0x99; 32]);
+        assert_eq!(*dek_arc.read().unwrap(), Some([0u8; 32]));
+    }
 }

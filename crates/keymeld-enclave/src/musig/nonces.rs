@@ -626,4 +626,86 @@ mod nonce_security_tests {
         }
         assert_eq!(seen.len(), 16);
     }
+
+    #[test]
+    fn batch_nonce_phase_accessor_and_completion_transitions() {
+        // generate_batch_nonces accepts NonceAggregation as well as NonceGeneration,
+        // and rejects CollectingParticipants.
+        let (mut proc, user, key) = processor();
+        let item_id = Uuid::now_v7();
+        let adaptor_cfg = AdaptorConfig::single(point());
+        proc.set_batch_items(BTreeMap::from([(
+            item_id,
+            item(item_id, vec![adaptor_cfg.clone()]),
+        )]))
+        .unwrap();
+        proc.update_session_phase(SessionPhase::CollectingParticipants)
+            .unwrap();
+        assert!(proc.generate_batch_nonces(&user, 0, &key).is_err());
+
+        proc.update_session_phase(SessionPhase::NonceAggregation)
+            .unwrap();
+        let nonces = proc.generate_batch_nonces(&user, 0, &key).unwrap();
+        assert!(nonces.contains_key(&item_id));
+
+        // get_user_batch_nonce_data returns the adaptor nonce entry.
+        let fetched = proc
+            .get_user_batch_nonce_data(&user)
+            .expect("adaptor nonce data must be present");
+        match fetched.get(&item_id) {
+            Some(NonceData::Adaptor(list)) => assert_eq!(list.len(), 1),
+            other => panic!("expected adaptor nonce data, got {other:?}"),
+        }
+
+        // Two-participant adaptor round: incomplete until both nonces arrive;
+        // check_nonce_completion advances phase to NonceAggregation once complete.
+        let session_id = SessionId::new_v7();
+        let u1 = UserId::new_v7();
+        let u2 = UserId::new_v7();
+        let s1 = SecretKey::from_byte_array([41; 32]).unwrap();
+        let s2 = SecretKey::from_byte_array([42; 32]).unwrap();
+        let mut p2 = MusigProcessor::new(
+            &session_id,
+            TaprootTweak::None,
+            Some(2),
+            vec![u1.clone(), u2.clone()],
+        );
+        p2.add_participant(u1.clone(), s1.public_key(secp256k1::SECP256K1))
+            .unwrap();
+        p2.add_participant(u2.clone(), s2.public_key(secp256k1::SECP256K1))
+            .unwrap();
+        p2.create_key_aggregation_context(&session_id).unwrap();
+        assert!(!p2.all_batch_nonces_complete());
+
+        let ordered = p2.session_metadata.get_all_participant_ids();
+        let idx1 = ordered.iter().position(|id| id == &u1).unwrap();
+        let idx2 = ordered.iter().position(|id| id == &u2).unwrap();
+        let k1 = KeyMaterial::new(s1.secret_bytes().to_vec());
+        let k2 = KeyMaterial::new(s2.secret_bytes().to_vec());
+        p2.set_batch_items(BTreeMap::from([(
+            item_id,
+            item(item_id, vec![adaptor_cfg]),
+        )]))
+        .unwrap();
+
+        let n1 = p2.generate_batch_nonces(&u1, idx1, &k1).unwrap();
+        assert!(!p2.all_batch_nonces_complete());
+        let n2 = p2.generate_batch_nonces(&u2, idx2, &k2).unwrap();
+        assert!(!p2.all_batch_nonces_complete());
+
+        p2.store_batch_nonces(&u1, n1).unwrap();
+        assert!(!p2.all_batch_nonces_complete());
+        p2.store_batch_nonces(&u2, n2).unwrap();
+        assert!(p2.all_batch_nonces_complete());
+
+        assert_eq!(
+            p2.get_session_metadata().phase,
+            SessionPhase::NonceGeneration
+        );
+        p2.check_nonce_completion().unwrap();
+        assert_eq!(
+            p2.get_session_metadata().phase,
+            SessionPhase::NonceAggregation
+        );
+    }
 }

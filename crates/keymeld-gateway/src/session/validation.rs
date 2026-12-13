@@ -151,4 +151,89 @@ mod tests {
         assert!(existing.contains_key(&user1));
         assert!(existing.contains_key(&user2));
     }
+
+    #[test]
+    fn is_expired_is_strictly_greater_than_expires_at() {
+        let mut checked = false;
+        for _ in 0..3 {
+            let before = current_timestamp();
+            let expired = is_expired(before);
+            let after = current_timestamp();
+            if before == after {
+                assert!(!expired, "expires_at == now must not be expired");
+                checked = true;
+                break;
+            }
+        }
+        assert!(checked);
+    }
+
+    #[test]
+    fn enclave_and_participant_epoch_and_ordering_validations() {
+        use crate::enclave::{channel::ChannelCredentials, EnclaveConfig};
+        use keymeld_core::managed_socket::{config::TimeoutConfig, transport::SocketConnector};
+        use std::sync::Arc;
+
+        let creds = ChannelCredentials::dangerous_trust_unattested_enclaves([42; 32]).unwrap();
+        let manager = EnclaveManager::new_with_credentials(
+            vec![EnclaveConfig {
+                id: 1,
+                cid: 3,
+                port: 9,
+                connector: SocketConnector::tcp("127.0.0.1", 9),
+            }],
+            TimeoutConfig::default(),
+            Arc::new(creds),
+        )
+        .unwrap();
+
+        // validate_enclave_epochs: matching, mismatched, and missing
+        validate_enclave_epochs(&BTreeMap::from([(EnclaveId::new(1), 1)]), &manager).unwrap();
+        assert!(
+            validate_enclave_epochs(&BTreeMap::from([(EnclaveId::new(1), 2)]), &manager).is_err()
+        );
+        assert!(
+            validate_enclave_epochs(&BTreeMap::from([(EnclaveId::new(99), 1)]), &manager).is_err()
+        );
+
+        // validate_all_participants_epochs + ordering helpers
+        let u1 = UserId::parse("00000000-0000-7000-8000-000000000001").unwrap();
+        let u2 = UserId::parse("00000000-0000-7000-8000-000000000002").unwrap();
+        let make_p = |user_id: UserId, epoch: u64| ParticipantData {
+            registration_authorization: String::new(),
+            user_id,
+            user_key_id: 1,
+            enclave_id: EnclaveId::new(1),
+            enclave_key_epoch: epoch,
+            session_encrypted_data: None,
+            enclave_encrypted_data: String::new(),
+            auth_pubkey: vec![],
+            require_signing_approval: false,
+        };
+
+        let valid_participants = BTreeMap::from([
+            (u1.clone(), make_p(u1.clone(), 1)),
+            (u2.clone(), make_p(u2.clone(), 1)),
+        ]);
+        validate_all_participants_epochs(&valid_participants, &manager).unwrap();
+
+        let stale_participants = BTreeMap::from([
+            (u1.clone(), make_p(u1.clone(), 1)),
+            (u2.clone(), make_p(u2.clone(), 9)),
+        ]);
+        assert!(validate_all_participants_epochs(&stale_participants, &manager).is_err());
+
+        // Descending UUID order: u2 first, u1 second
+        let ordered = get_participants_in_order(&valid_participants);
+        assert_eq!(ordered, vec![u2.clone(), u1.clone()]);
+        validate_participant_ordering(&valid_participants, &[u2, u1.clone()]).unwrap();
+        assert!(validate_participant_ordering(
+            &valid_participants,
+            &[
+                u1,
+                UserId::parse("00000000-0000-7000-8000-000000000002").unwrap()
+            ]
+        )
+        .is_err());
+    }
 }

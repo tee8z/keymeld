@@ -16,6 +16,7 @@ import socket
 import time
 
 from common import (
+    HERE,
     MARK,
     ROOT,
     Stop,
@@ -24,6 +25,7 @@ from common import (
     build_lock,
     cargo_environment,
     copy_workspace,
+    host_triple,
     log,
     require_free_space,
     restore_files,
@@ -147,12 +149,16 @@ class Batches:
         self.store = work.scratch / "nextest"
         # Tests never read debug info, and generating and linking it is most of an incremental
         # orchestrator build. Debug assertions and overflow checks stay on.
-        self.environment = cargo_environment(
-            options.jobs,
-            CARGO_PROFILE_DEV_DEBUG=0,
-            CARGO_PROFILE_TEST_DEBUG=0,
-            CARGO_INCREMENTAL=int(options.incremental == "on"),
-        )
+        # Incremental scratch builds never hit sccache source hashes and sccache refuses
+        # CARGO_INCREMENTAL=1, so clear RUSTC_WRAPPER when incremental mode is enabled.
+        extra = {
+            "CARGO_PROFILE_DEV_DEBUG": 0,
+            "CARGO_PROFILE_TEST_DEBUG": 0,
+            "CARGO_INCREMENTAL": int(options.incremental == "on"),
+        }
+        if options.incremental == "on":
+            extra["RUSTC_WRAPPER"] = ""
+        self.environment = cargo_environment(options.jobs, **extra)
 
     def run(self):
         shard, shards = self.options.shard
@@ -295,7 +301,10 @@ class Batches:
         command += ["--config-file", str(config)]
         for expression in filter_expressions(self.tests, tests):
             command += ["-E", expression]
-        status, _, output = run_logged(command, self.scratch.root, self.environment, log_path)
+        runner_variable = "CARGO_TARGET_" + host_triple().upper().replace("-", "_") + "_RUNNER"
+        test_env = dict(self.environment)
+        test_env[runner_variable] = str(HERE / "test-runner.sh")
+        status, _, output = run_logged(command, self.scratch.root, test_env, log_path)
         junit = self.store / "mutants" / "junit.xml"
         if not junit.is_file():
             raise Stop(f"nextest exited {status} without results; see {log_path}\n{output[-2000:]}")
@@ -408,8 +417,8 @@ class Build:
     def build(self, mutants):
         """Apply `mutants` and build; returns (mutated files, None or [(message, spans)])."""
         mutated = self.batches.scratch.apply(mutants)
-        command = ["cargo", "nextest", "run", "--no-run", "--locked"]
-        command += [*self.targets, "--cargo-message-format", "json"]
+        command = ["cargo", "test", "--no-run", "--locked"]
+        command += [*self.targets, "--message-format", "json"]
         started = time.monotonic()
         status, stdout, output = run_logged(
             command, self.batches.scratch.root, self.batches.environment, self.log_path

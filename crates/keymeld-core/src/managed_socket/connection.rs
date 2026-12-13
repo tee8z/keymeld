@@ -1229,4 +1229,163 @@ mod fault_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn server_and_client_frame_boundaries_eof_and_health_state_methods() {
+        // 1. ServerHandler::read_request_from_reader accepts exact max_message_size_bytes
+        // and returns Ok(None) on clean EOF.
+        let req = Request {
+            request_id: 42,
+            command: "hello".to_string(),
+        };
+        let encoded_req = bincode::serialize(&req).unwrap();
+        let exact_cfg = TimeoutConfig {
+            max_message_size_bytes: encoded_req.len(),
+            ..Default::default()
+        };
+        let (mut client_io, server_io) = tokio::io::duplex(256);
+        let (mut reader, _writer) = tokio::io::split(server_io);
+        client_io
+            .write_all(&(encoded_req.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        client_io.write_all(&encoded_req).await.unwrap();
+        drop(client_io);
+
+        let mut hdr = [0u8; FRAME_HEADER_SIZE];
+        let got = ServerHandler::<String, String>::read_request_from_reader(
+            &mut reader,
+            &mut hdr,
+            &exact_cfg,
+        )
+        .await
+        .unwrap()
+        .expect("exact max size request must be accepted");
+        assert_eq!(got.request_id, 42);
+        assert_eq!(got.command, "hello");
+
+        let eof = ServerHandler::<String, String>::read_request_from_reader(
+            &mut reader,
+            &mut hdr,
+            &exact_cfg,
+        )
+        .await
+        .unwrap();
+        assert!(eof.is_none(), "clean EOF must return Ok(None)");
+
+        // 2. ClientHandler::send_message exact boundary succeeds, > max fails.
+        let (_peer, local) = tokio::io::duplex(256);
+        let (_r, mut writer) = tokio::io::split(local);
+        let send_cfg = TimeoutConfig {
+            max_message_size_bytes: 10,
+            ..Default::default()
+        };
+        ClientHandler::<String, String>::send_message(&mut writer, &[1u8; 10], &send_cfg)
+            .await
+            .unwrap();
+        let err = ClientHandler::<String, String>::send_message(&mut writer, &[1u8; 12], &send_cfg)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Message too large before sending"));
+
+        // 3. ClientHandler::handle_read_task accepts exact max size and rejects > max size.
+        let resp = Response {
+            request_id: 7,
+            response: "ok".to_string(),
+        };
+        let encoded_resp = bincode::serialize(&resp).unwrap();
+        for (limit, expect_received) in [
+            (encoded_resp.len(), true),
+            (encoded_resp.len().saturating_sub(2), false),
+        ] {
+            let (mut server_io, client_io) = tokio::io::duplex(256);
+            let (reader, _w) = tokio::io::split(client_io);
+            let pending = Arc::new(DashMap::new());
+            let (tx, mut rx) = mpsc::channel(4);
+            pending.insert(7u128, (tx, Instant::now()));
+            let cfg = TimeoutConfig {
+                max_message_size_bytes: limit,
+                ..Default::default()
+            };
+            server_io
+                .write_all(&(encoded_resp.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            server_io.write_all(&encoded_resp).await.unwrap();
+            drop(server_io);
+
+            ClientHandler::<String, String>::handle_read_task(
+                reader,
+                pending,
+                cfg,
+                Arc::new(MetricsTracker::new()),
+                Arc::new(RequestRateTracker::new()),
+            )
+            .await
+            .unwrap();
+            if expect_received {
+                assert_eq!(rx.recv().await.as_deref(), Some("ok"));
+            } else {
+                assert!(rx.recv().await.is_none());
+            }
+        }
+
+        // 4. Client & MultiplexedConnectionHandler health, in_flight, and connection_state.
+        let cfg = TimeoutConfig::default();
+        let active = Arc::new(AtomicU32::new(0));
+        let (mut handler, client) = create_client_with_wrapper::<String, String>(active, &cfg);
+        assert!(handler.is_healthy());
+        assert_eq!(handler.connection_state(), ConnectionState::Idle);
+        assert!(client.is_connected());
+        assert!(client.is_healthy());
+        assert_eq!(client.connection_state(), ConnectionState::Idle);
+        assert_eq!(client.in_flight(), 0);
+
+        // Extract the receiver from the client handler so we can inspect in_flight mid-request.
+        let ConnectionHandler::Client(ref mut ch) = handler.handler else {
+            panic!("expected client handler");
+        };
+        let (req_tx, dummy_rx) = mpsc::channel(4);
+        let mut req_rx = std::mem::replace(&mut ch.request_rx, dummy_rx);
+        let client = Arc::new(client);
+        let client_clone = client.clone();
+        let send_task = tokio::spawn(async move {
+            let r = client_clone.create_request("ping".to_string());
+            client_clone.send_request(r).await
+        });
+        let (_req, resp_tx) = req_rx.recv().await.unwrap();
+        assert_eq!(client.in_flight(), 1);
+        resp_tx.send("pong".to_string()).await.unwrap();
+        assert_eq!(send_task.await.unwrap().unwrap(), "pong");
+        assert_eq!(client.in_flight(), 0);
+
+        // Recording a successful request makes state Active and keeps it healthy.
+        handler
+            .metrics
+            .record_successful_request(std::time::Duration::from_millis(5));
+        assert_eq!(handler.connection_state(), ConnectionState::Active);
+        assert_eq!(client.connection_state(), ConnectionState::Active);
+        assert!(handler.is_healthy());
+        assert!(client.is_healthy());
+
+        // Recording failures pushes failure rate >= 50% -> unhealthy while still connected.
+        handler.metrics.record_failed_request();
+        handler.metrics.record_failed_request();
+        assert!(!handler.is_healthy());
+        assert!(!client.is_healthy());
+
+        // Dropping the receiver disconnects the client (and restores a healthy metrics tracker
+        // on a fresh client to test disconnected + healthy metrics -> !is_healthy and Failed).
+        drop(req_rx);
+        drop(req_tx);
+        let fresh_metrics = Arc::new(MetricsTracker::new());
+        let (tx2, rx2) = mpsc::channel::<RequestWithResponse<String, String>>(4);
+        let client2 = Client::new(tx2, cfg, fresh_metrics);
+        assert!(client2.is_connected());
+        assert!(client2.is_healthy());
+        drop(rx2);
+        assert!(!client2.is_connected());
+        assert!(!client2.is_healthy());
+        assert_eq!(client2.connection_state(), ConnectionState::Failed);
+    }
 }

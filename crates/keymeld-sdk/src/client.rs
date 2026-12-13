@@ -225,6 +225,20 @@ mod tests {
         assert!(!client.has_credentials());
     }
 
+    #[test]
+    fn test_custom_polling_config() {
+        let client = KeyMeldClient::builder("https://gateway.example.com", UserId::new_v7())
+            .polling_config(PollingConfig::fast())
+            .build()
+            .unwrap();
+
+        assert_eq!(client.polling_config().max_attempts, 60);
+        assert_eq!(
+            client.polling_config().initial_delay,
+            std::time::Duration::from_millis(100)
+        );
+    }
+
     #[tokio::test]
     async fn builder_request_headers_reach_the_gateway() {
         use reqwest::header::{HeaderName, HeaderValue};

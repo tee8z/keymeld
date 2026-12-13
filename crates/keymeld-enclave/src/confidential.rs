@@ -1261,6 +1261,537 @@ mod tests {
         assert!(expiry_period("PERIOD", Some("59")).is_err());
         assert!(expiry_period("PERIOD", Some("an hour")).is_err());
     }
+
+    #[tokio::test]
+    async fn constants_env_cache_locks_referenced_sessions_and_expiry_boundaries() {
+        assert_eq!(MAX_REPLAY_BYTES, 64 * 1024 * 1024);
+        #[cfg(feature = "escrow")]
+        assert_eq!(PRESSURED_IDLE_KEYGEN, Duration::from_secs(300));
+
+        // SessionExpiry::from_env reads env vars.
+        struct EnvGuard(Vec<(&'static str, Option<String>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        {
+            let _guard = EnvGuard(vec![
+                (
+                    "ENCLAVE_SESSION_IDLE_SECS",
+                    std::env::var("ENCLAVE_SESSION_IDLE_SECS").ok(),
+                ),
+                (
+                    "ENCLAVE_FINISHED_SIGNING_SECS",
+                    std::env::var("ENCLAVE_FINISHED_SIGNING_SECS").ok(),
+                ),
+            ]);
+            std::env::set_var("ENCLAVE_SESSION_IDLE_SECS", "120");
+            std::env::set_var("ENCLAVE_FINISHED_SIGNING_SECS", "90");
+            let env_expiry = SessionExpiry::from_env().unwrap();
+            assert_eq!(env_expiry.idle_keygen, Duration::from_secs(120));
+            assert_eq!(env_expiry.finished_signing, Duration::from_secs(90));
+        }
+
+        // State::reply_sessions deduplicates and includes parent keygen.
+        let mut state = State::default();
+        let kg = SessionId::new_v7();
+        let sg = SessionId::new_v7();
+        state.owners.insert(
+            sg.clone(),
+            SessionOwner {
+                creator_key: public(3),
+                signing_key: public(5),
+                route_id: Uuid::now_v7(),
+                keygen: Some(kg.clone()),
+                last_used: Instant::now(),
+            },
+        );
+        let rs = state.reply_sessions(std::slice::from_ref(&sg));
+        assert_eq!(rs, vec![sg.clone(), kg.clone()]);
+        let rs_dup = state.reply_sessions(&[sg.clone(), kg.clone()]);
+        assert_eq!(rs_dup, vec![sg, kg]);
+
+        // State::cache_response exact bounds and eviction + reply_cache_bytes.
+        let make_env = |ct: &str| EnclaveEnvelope {
+            transport_version: TRANSPORT_VERSION,
+            destination_enclave: EnclaveId::new(1),
+            opaque_route_id: Uuid::now_v7(),
+            correlation_id: "00".repeat(32),
+            ciphertext: ct.to_string(),
+        };
+        let dispatcher = ConfidentialDispatcher::default();
+        assert_eq!(dispatcher.reply_cache_bytes(), Some(0));
+        {
+            let mut st = dispatcher.state.lock().unwrap();
+            assert_eq!(dispatcher.reply_cache_bytes(), None);
+            // max_entries == 0 must not cache even when ciphertext fits max_bytes.
+            st.cache_response(
+                (vec![1], "k0".into()),
+                [0; 32],
+                make_env("aabb"),
+                vec![],
+                0,
+                100,
+            );
+            assert!(st.replies.is_empty());
+            // ciphertext.len() == max_bytes (4 == 4) must cache.
+            st.cache_response(
+                (vec![1], "k1".into()),
+                [1; 32],
+                make_env("aabb"),
+                vec![],
+                4,
+                4,
+            );
+            assert_eq!(st.replies.len(), 1);
+            assert_eq!(st.reply_bytes, 4);
+            // ciphertext.len() > max_bytes (6 > 4) must not cache.
+            st.cache_response(
+                (vec![1], "k2".into()),
+                [2; 32],
+                make_env("aabbcc"),
+                vec![],
+                4,
+                4,
+            );
+            assert_eq!(st.replies.len(), 1);
+            // Exact combined byte budget (4 + 4 == 8) must keep both entries without eviction.
+            st.cache_response(
+                (vec![1], "k3".into()),
+                [3; 32],
+                make_env("ccdd"),
+                vec![],
+                4,
+                8,
+            );
+            assert_eq!(st.replies.len(), 2);
+            assert_eq!(st.reply_bytes, 8);
+            // Exceeding byte budget (8 + 6 > 8) evicts older entries to fit.
+            st.cache_response(
+                (vec![1], "k4".into()),
+                [4; 32],
+                make_env("112233"),
+                vec![],
+                4,
+                8,
+            );
+            assert_eq!(st.replies.len(), 1);
+            assert_eq!(st.reply_bytes, 6);
+        }
+        assert_eq!(dispatcher.reply_cache_bytes(), Some(6));
+
+        // ConfidentialDispatcher::lock & try_lock evict dropped weak entries and retain held ones.
+        let s1 = SessionId::new_v7();
+        let s2 = SessionId::new_v7();
+        let s3 = SessionId::new_v7();
+        {
+            let _g1 = dispatcher.lock(&s1).await.unwrap();
+        }
+        let g2 = dispatcher.lock(&s2).await.unwrap();
+        let _g3 = dispatcher.lock(&s3).await.unwrap();
+        {
+            let locks = dispatcher.locks.lock().unwrap();
+            assert!(!locks.contains_key(&s1));
+            assert!(locks.contains_key(&s2));
+        }
+        drop(g2);
+        let s4 = SessionId::new_v7();
+        let _g4 = dispatcher.try_lock(&s4).unwrap();
+        assert!(!dispatcher.locks.lock().unwrap().contains_key(&s2));
+
+        // referenced_sessions covers ClearSession, StoreKeyFromKeygen, and RestoreKey.
+        let k_id = SessionId::new_v7();
+        let s_id = SessionId::new_v7();
+        assert_eq!(
+            referenced_sessions(&EnclaveCommand::System(SystemCommand::ClearSession(
+                ClearSessionCommand {
+                    keygen_session_id: Some(k_id.clone()),
+                    signing_session_id: Some(s_id.clone()),
+                }
+            ))),
+            vec![k_id.clone(), s_id]
+        );
+        assert_eq!(
+            referenced_sessions(&EnclaveCommand::UserKey(
+                UserKeyCommand::StoreKeyFromKeygen(
+                    keymeld_core::protocol::StoreKeyFromKeygenCommand {
+                        user_id: keymeld_core::UserId::new_v7(),
+                        key_id: keymeld_core::KeyId::new_v7(),
+                        keygen_session_id: k_id.clone(),
+                        authorization: String::new(),
+                    }
+                )
+            )),
+            vec![k_id.clone()]
+        );
+        assert_eq!(
+            referenced_sessions(&EnclaveCommand::UserKey(UserKeyCommand::RestoreKey(
+                keymeld_core::protocol::RestoreUserKeyCommand {
+                    user_id: keymeld_core::UserId::new_v7(),
+                    key_id: keymeld_core::KeyId::new_v7(),
+                    encrypted_private_key: String::new(),
+                    auth_pubkey: vec![],
+                    origin_keygen_session_id: Some(k_id.clone()),
+                    created_at: 0,
+                }
+            ))),
+            vec![k_id]
+        );
+
+        // expire_sessions:
+        // (a) An idle unfinished signing session whose parent keygen is fresh must NOT be
+        //     expired as a keygen session.
+        let op = operator();
+        let route = Uuid::now_v7();
+        let keygen = held_keygen(&op, route);
+        let signing = owned_signing(&op, &keygen);
+        let sig_init = crate::operations::SigningInitialized::new(
+            signing.clone(),
+            keymeld_core::SessionSecret::new_random(),
+            None,
+            crate::musig::MusigProcessor::new(
+                &signing,
+                keymeld_core::protocol::TaprootTweak::None,
+                None,
+                vec![],
+            ),
+        );
+        op.sessions.insert(
+            signing.clone(),
+            ContextAwareSession::new(
+                OperatorStatus::Signing(SigningStatus::Initialized(sig_init)),
+                SessionContext::new_signing(signing.clone(), keygen.clone(), Vec::new()),
+                native_context(),
+            ),
+        );
+        let expiry = SessionExpiry {
+            idle_keygen: Duration::from_secs(600),
+            finished_signing: Duration::from_secs(60),
+        };
+        let now = Instant::now() + Duration::from_secs(700);
+        // Refresh keygen to `now`, leaving signing 700s behind (>= idle_keygen).
+        op.confidential
+            .state
+            .lock()
+            .unwrap()
+            .owners
+            .get_mut(&keygen)
+            .unwrap()
+            .last_used = now;
+        assert_eq!(op.expire_sessions(&expiry, now), ExpiredSessions::default());
+        assert!(op.sessions.contains_key(&signing));
+
+        // (b) Exact idle_keygen boundary expires keygen.
+        let op2 = operator();
+        let kg2 = held_keygen(&op2, Uuid::now_v7());
+        let exact_now =
+            op2.confidential.state.lock().unwrap().owners[&kg2].last_used + expiry.idle_keygen;
+        assert_eq!(
+            op2.expire_sessions(&expiry, exact_now),
+            ExpiredSessions {
+                keygen: 1,
+                signing: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn authorize_confidential_enforces_session_ownership_restart_probe_and_registration_roles() {
+        use keymeld_core::authorization::{
+            EnclaveRecipientAuthorization, RegistrationAuthorization, RegistrationContext,
+            SessionAuthorizationManifest, SignedSessionManifest, SigningAuthorization,
+        };
+        use keymeld_core::protocol::{
+            InitKeygenSessionCommand, InitSigningSessionCommand, ParticipantRegistrationData,
+            ValidateRegistrationCommand,
+        };
+
+        let op = operator();
+        let route = Uuid::now_v7();
+        let user_a = keymeld_core::UserId::new_v7();
+        let user_b = keymeld_core::UserId::new_v7();
+        let keygen_id = SessionId::new_v7();
+        let manifest = SignedSessionManifest::sign(
+            SessionAuthorizationManifest {
+                keygen_session_id: keygen_id.clone(),
+                coordinator_user_id: user_a.clone(),
+                creator_pubkey: public(3),
+                signing_pubkey: public(5),
+                session_public_key: public(6),
+                participant_verifiers: BTreeMap::from([
+                    (user_a.clone(), public(7)),
+                    (user_b.clone(), public(8)),
+                ]),
+                timeout_secs: 300,
+                max_signing_sessions: Some(5),
+                encrypted_taproot_tweak: "aa".into(),
+                subset_definitions: vec![],
+                deposit_scope: None,
+            },
+            &[3; 32],
+        )
+        .unwrap();
+        let rec_auth = EnclaveRecipientAuthorization::sign(
+            &manifest,
+            BTreeMap::from([
+                (user_a.clone(), EnclaveId::new(1)),
+                (user_b, EnclaveId::new(1)),
+            ]),
+            BTreeMap::from([(EnclaveId::new(1), public(2))]),
+            &[3; 32],
+        )
+        .unwrap();
+
+        let sign_req = |cmd: Command, authority: u8, req_route: Uuid| {
+            ConfidentialRequest::sign(
+                RoutingHeader {
+                    transport_version: TRANSPORT_VERSION,
+                    destination_enclave: EnclaveId::new(1),
+                    opaque_route_id: req_route,
+                    correlation_id: String::new(),
+                },
+                public(2),
+                1,
+                &[authority; 32],
+                public(4),
+                cmd,
+            )
+            .unwrap()
+        };
+
+        // 1. Keygen InitSession rejected when session already exists natively without owner.
+        let init_kg_cmd = Command::new(EnclaveCommand::Musig(MusigCommand::Keygen(
+            KeygenCommand::InitSession(InitKeygenSessionCommand {
+                keygen_session_id: keygen_id.clone(),
+                authorization_manifest: Box::new(manifest.clone()),
+                recipient_authorization: Box::new(rec_auth.clone()),
+                coordinator_user_id: None,
+                coordinator_encrypted_private_key: None,
+                encrypted_session_secret: None,
+                timeout_secs: 300,
+                enclave_public_keys: vec![],
+                expected_participant_count: 2,
+                expected_participants: manifest
+                    .manifest
+                    .participant_verifiers
+                    .keys()
+                    .cloned()
+                    .collect(),
+                encrypted_taproot_tweak: "aa".into(),
+                subset_definitions: vec![],
+            }),
+        )));
+        op.sessions.insert(
+            keygen_id.clone(),
+            ContextAwareSession::new(
+                OperatorStatus::Keygen(KeygenStatus::Initialized(KeygenInitialized::new(
+                    keygen_id.clone(),
+                ))),
+                SessionContext::new_keygen(keygen_id.clone()),
+                native_context(),
+            ),
+        );
+        let state = State::default();
+        assert!(op
+            .authorize_confidential(&state, &sign_req(init_kg_cmd, 3, route))
+            .is_err());
+
+        // 2. CheckKeygenSession restart probe checks: native session exists, wrong session id,
+        //    wrong enclave key, and valid probe.
+        let probe_cmd = |sid: SessionId, auth: EnclaveRecipientAuthorization| {
+            Command::new(EnclaveCommand::System(SystemCommand::CheckKeygenSession {
+                keygen_session_id: sid,
+                recipient_authorization: Box::new(auth),
+            }))
+        };
+        // Native session present -> rejected even with valid rec_auth.
+        assert!(op
+            .authorize_confidential(
+                &state,
+                &sign_req(probe_cmd(keygen_id.clone(), rec_auth.clone()), 3, route),
+            )
+            .is_err());
+        op.sessions.remove(&keygen_id);
+        // Valid probe when absent from both owners and sessions -> Ok(None).
+        op.authorize_confidential(
+            &state,
+            &sign_req(probe_cmd(keygen_id.clone(), rec_auth.clone()), 3, route),
+        )
+        .unwrap();
+        // Wrong keygen_session_id in probe -> Err.
+        assert!(op
+            .authorize_confidential(
+                &state,
+                &sign_req(probe_cmd(SessionId::new_v7(), rec_auth.clone()), 3, route),
+            )
+            .is_err());
+        // Wrong recipient public key for self.enclave_id -> Err.
+        let mut wrong_rec = rec_auth;
+        wrong_rec
+            .recipient_public_keys
+            .insert(EnclaveId::new(1), public(9));
+        let wrong_rec_sig = keymeld_core::authorization::sign_authorization(
+            &[3; 32],
+            "enclave-recipients",
+            &(
+                &wrong_rec.keygen_session_id,
+                &wrong_rec.manifest_hash,
+                &wrong_rec.user_enclave_assignments,
+                &wrong_rec.recipient_public_keys,
+            ),
+        )
+        .unwrap();
+        wrong_rec.signature = wrong_rec_sig;
+        assert!(op
+            .authorize_confidential(
+                &state,
+                &sign_req(probe_cmd(keygen_id.clone(), wrong_rec), 3, route),
+            )
+            .is_err());
+
+        // 3. Signing InitSession: existing owner checks (happy, wrong creator_key, wrong
+        //    signing_key, wrong route) and pre-existing native signing session check.
+        let mut state = State::default();
+        let owner = SessionOwner {
+            creator_key: public(3),
+            signing_key: public(5),
+            route_id: route,
+            keygen: None,
+            last_used: Instant::now(),
+        };
+        state.owners.insert(keygen_id.clone(), owner.clone());
+        let signing_id = SessionId::new_v7();
+        let init_sig_cmd = Command::new(EnclaveCommand::Musig(MusigCommand::Signing(
+            SigningCommand::InitSession(InitSigningSessionCommand {
+                keygen_session_id: keygen_id.clone(),
+                signing_session_id: signing_id.clone(),
+                signing_authorization: SigningAuthorization::sign(
+                    &[5; 32],
+                    &keygen_id,
+                    &signing_id,
+                    300,
+                    &[],
+                )
+                .unwrap(),
+                user_ids: vec![],
+                encrypted_taproot_tweak: "aa".into(),
+                expected_participant_count: 2,
+                approval_signatures: vec![],
+                batch_items: vec![],
+            }),
+        )));
+
+        // Native signing session exists without owner -> Err.
+        op.sessions.insert(
+            signing_id.clone(),
+            ContextAwareSession::new(
+                OperatorStatus::Signing(SigningStatus::Failed(SigningFailed::new(
+                    signing_id.clone(),
+                    std::time::SystemTime::now(),
+                    "x".into(),
+                ))),
+                SessionContext::new_signing(signing_id.clone(), keygen_id.clone(), Vec::new()),
+                native_context(),
+            ),
+        );
+        assert!(op
+            .authorize_confidential(&state, &sign_req(init_sig_cmd.clone(), 5, route))
+            .is_err());
+        op.sessions.remove(&signing_id);
+
+        // Matching existing owner -> Ok(None).
+        state.owners.insert(
+            signing_id.clone(),
+            SessionOwner {
+                keygen: Some(keygen_id.clone()),
+                ..owner.clone()
+            },
+        );
+        assert!(op
+            .authorize_confidential(&state, &sign_req(init_sig_cmd.clone(), 5, route))
+            .unwrap()
+            .is_none());
+
+        // Mismatched existing.creator_key only (request signed by signing_key 5).
+        state.owners.insert(
+            signing_id.clone(),
+            SessionOwner {
+                creator_key: public(9),
+                keygen: Some(keygen_id.clone()),
+                ..owner.clone()
+            },
+        );
+        assert!(op
+            .authorize_confidential(&state, &sign_req(init_sig_cmd.clone(), 5, route))
+            .is_err());
+
+        // Mismatched existing.signing_key only (request signed by creator_key 3).
+        state.owners.insert(
+            signing_id.clone(),
+            SessionOwner {
+                signing_key: public(9),
+                keygen: Some(keygen_id.clone()),
+                ..owner.clone()
+            },
+        );
+        assert!(op
+            .authorize_confidential(&state, &sign_req(init_sig_cmd.clone(), 3, route))
+            .is_err());
+
+        // Mismatched existing.route_id only (!existing.allows(request)).
+        state.owners.insert(
+            signing_id,
+            SessionOwner {
+                route_id: Uuid::now_v7(),
+                keygen: Some(keygen_id.clone()),
+                ..owner
+            },
+        );
+        assert!(op
+            .authorize_confidential(&state, &sign_req(init_sig_cmd, 3, route))
+            .is_err());
+
+        // 4. ValidateRegistration allows creator (3), signing (5), invited participant (7),
+        //    and rejects uninvited stranger (9).
+        let reg_ctx = RegistrationContext {
+            keygen_session_id: keygen_id,
+            manifest_hash: manifest.digest().unwrap(),
+            user_id: user_a.clone(),
+            enclave_id: EnclaveId::new(1),
+            enclave_key_epoch: 1,
+            public_key: public(11),
+            auth_pubkey: public(12),
+            require_signing_approval: false,
+        };
+        let reg_auth = RegistrationAuthorization::sign(&[7; 32], reg_ctx, "aabb").unwrap();
+        let val_cmd = Command::new(EnclaveCommand::System(SystemCommand::ValidateRegistration(
+            ValidateRegistrationCommand {
+                authorization_manifest: Box::new(manifest),
+                participant: ParticipantRegistrationData {
+                    user_id: user_a,
+                    registration_authorization: reg_auth,
+                    enclave_encrypted_data: "aabb".into(),
+                    auth_pubkey: public(12),
+                    require_signing_approval: false,
+                },
+            },
+        )));
+        op.authorize_confidential(&state, &sign_req(val_cmd.clone(), 3, route))
+            .unwrap();
+        op.authorize_confidential(&state, &sign_req(val_cmd.clone(), 5, route))
+            .unwrap();
+        op.authorize_confidential(&state, &sign_req(val_cmd.clone(), 7, route))
+            .unwrap();
+        assert!(op
+            .authorize_confidential(&state, &sign_req(val_cmd, 9, route))
+            .is_err());
+    }
 }
 
 #[cfg(test)]

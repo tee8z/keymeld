@@ -138,3 +138,55 @@ impl SessionMetadata {
         self.expected_participants = self.get_all_participant_ids();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use musig2::secp256k1::{SecretKey, SECP256K1};
+
+    #[test]
+    fn session_metadata_tracks_participants_duplicates_and_canonical_order() {
+        let session_id = SessionId::new_v7();
+        let u1 = UserId::new_v7();
+        let u2 = UserId::new_v7();
+        let stranger = UserId::new_v7();
+        let mut keys = [
+            SecretKey::from_byte_array([61; 32])
+                .unwrap()
+                .public_key(SECP256K1),
+            SecretKey::from_byte_array([62; 32])
+                .unwrap()
+                .public_key(SECP256K1),
+        ];
+        keys.sort_by_key(|k| k.serialize());
+        // Assign the larger key to u1 so initial order [u1, u2] differs from BIP327 order [u2, u1].
+        let (small_pk, large_pk) = (keys[0], keys[1]);
+
+        let mut meta = SessionMetadata::new(
+            session_id,
+            vec![u1.clone(), u2.clone()],
+            None,
+            TaprootTweak::None,
+        );
+        assert_eq!(meta.participant_count(), 0);
+        assert!(!meta.has_all_participants());
+
+        // Unexpected user is rejected.
+        assert!(meta.add_participant(stranger, small_pk).is_err());
+
+        meta.add_participant(u1.clone(), large_pk).unwrap();
+        assert_eq!(meta.participant_count(), 1);
+        assert!(!meta.has_all_participants());
+
+        // Duplicate expected user is rejected.
+        assert!(meta.add_participant(u1.clone(), large_pk).is_err());
+
+        meta.add_participant(u2.clone(), small_pk).unwrap();
+        assert_eq!(meta.participant_count(), 2);
+        assert!(meta.has_all_participants());
+
+        assert_eq!(meta.expected_participants, vec![u1.clone(), u2.clone()]);
+        meta.update_expected_participants_from_actual();
+        assert_eq!(meta.expected_participants, vec![u2, u1]);
+    }
+}

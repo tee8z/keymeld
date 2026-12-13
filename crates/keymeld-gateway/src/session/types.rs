@@ -75,3 +75,52 @@ impl ParticipantData {
             }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enclave::{channel::ChannelCredentials, EnclaveConfig, EnclaveManager};
+    use keymeld_core::managed_socket::{config::TimeoutConfig, transport::SocketConnector};
+    use std::sync::Arc;
+
+    #[test]
+    fn participant_data_validate_epoch_checks_exact_match_and_presence() {
+        let creds = ChannelCredentials::dangerous_trust_unattested_enclaves([42; 32]).unwrap();
+        let manager = EnclaveManager::new_with_credentials(
+            vec![EnclaveConfig {
+                id: 1,
+                cid: 3,
+                port: 9,
+                connector: SocketConnector::tcp("127.0.0.1", 9),
+            }],
+            TimeoutConfig::default(),
+            Arc::new(creds),
+        )
+        .unwrap();
+
+        let make_participant = |enclave_id: EnclaveId, epoch: u64| ParticipantData {
+            user_id: UserId::new_v7(),
+            user_key_id: 1,
+            enclave_id,
+            enclave_key_epoch: epoch,
+            session_encrypted_data: None,
+            enclave_encrypted_data: String::new(),
+            auth_pubkey: vec![],
+            require_signing_approval: false,
+            registration_authorization: String::new(),
+        };
+
+        // Matching enclave (1) and epoch (1) succeeds
+        make_participant(EnclaveId::new(1), 1)
+            .validate_epoch(&manager)
+            .unwrap();
+        // Mismatched epoch fails
+        assert!(make_participant(EnclaveId::new(1), 2)
+            .validate_epoch(&manager)
+            .is_err());
+        // Missing enclave fails
+        assert!(make_participant(EnclaveId::new(99), 1)
+            .validate_epoch(&manager)
+            .is_err());
+    }
+}

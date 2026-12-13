@@ -505,3 +505,97 @@ impl MusigProcessor {
             .any(|session| session.coordinator)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use musig2::secp256k1::{SecretKey, SECP256K1};
+
+    #[test]
+    fn processor_aggregation_subsets_sessions_phase_and_coordinator() {
+        let session_id = SessionId::new_v7();
+        let u1 = UserId::new_v7();
+        let u2 = UserId::new_v7();
+        let u3 = UserId::new_v7();
+        let pk1 = SecretKey::from_byte_array([51; 32])
+            .unwrap()
+            .public_key(SECP256K1);
+        let pk2 = SecretKey::from_byte_array([52; 32])
+            .unwrap()
+            .public_key(SECP256K1);
+        let pk3 = SecretKey::from_byte_array([53; 32])
+            .unwrap()
+            .public_key(SECP256K1);
+
+        let mut proc = MusigProcessor::new(
+            &session_id,
+            TaprootTweak::None,
+            Some(3),
+            vec![u1.clone(), u2.clone(), u3.clone()],
+        );
+        assert_eq!(proc.get_user_session_count(), 0);
+        assert_eq!(proc.user_sessions_count(), 0);
+        assert_eq!(proc.get_all_user_sessions().count(), 0);
+        assert!(!proc.is_coordinator());
+
+        // With only 1 of 3 participants, key_agg_ctx must NOT be created.
+        proc.add_participant(u1.clone(), pk1).unwrap();
+        proc.create_key_aggregation_context(&session_id).unwrap();
+        assert!(proc.get_session_metadata().key_agg_ctx.is_none());
+
+        proc.add_participant(u2.clone(), pk2).unwrap();
+        proc.add_participant(u3.clone(), pk3).unwrap();
+        proc.create_key_aggregation_context(&session_id).unwrap();
+        assert!(proc.get_session_metadata().key_agg_ctx.is_some());
+
+        // Subset aggregates: 3-member subset computed, 1-member subset skipped.
+        let sub3 = Uuid::now_v7();
+        let sub1 = Uuid::now_v7();
+        proc.set_subset_definitions(vec![
+            SubsetDefinition {
+                subset_id: sub3,
+                participants: vec![u1.clone(), u2.clone(), u3.clone()],
+            },
+            SubsetDefinition {
+                subset_id: sub1,
+                participants: vec![u1.clone()],
+            },
+        ]);
+        let aggregates = proc.compute_subset_aggregates().unwrap();
+        assert!(aggregates.contains_key(&sub3));
+        assert!(!aggregates.contains_key(&sub1));
+
+        // insert_user_session, counts, iterator, coordinator flag, and phase transition.
+        let make_session =
+            |user_id: UserId, coordinator: bool, signer_index: usize| UserMusigSession {
+                user_id,
+                coordinator,
+                signer_index,
+                private_key: None,
+                auth_pubkey: None,
+                require_signing_approval: false,
+                escrow: None,
+                batch_first_rounds: BTreeMap::new(),
+                batch_second_rounds: BTreeMap::new(),
+                batch_adaptor_first_rounds: BTreeMap::new(),
+                batch_adaptor_second_rounds: BTreeMap::new(),
+            };
+        proc.insert_user_session(u1.clone(), make_session(u1.clone(), false, 0));
+        assert_eq!(proc.get_user_session_count(), 1);
+        assert_eq!(proc.user_sessions_count(), 1);
+        assert!(!proc.is_coordinator());
+
+        proc.insert_user_session(u2.clone(), make_session(u2.clone(), true, 1));
+        assert_eq!(proc.get_user_session_count(), 2);
+        assert_eq!(proc.user_sessions_count(), 2);
+        assert_eq!(proc.get_all_user_sessions().count(), 2);
+        assert!(proc.is_coordinator());
+
+        proc.update_session_phase(SessionPhase::NonceAggregation)
+            .unwrap();
+        assert_eq!(
+            proc.get_session_metadata().phase,
+            SessionPhase::NonceAggregation
+        );
+    }
+}

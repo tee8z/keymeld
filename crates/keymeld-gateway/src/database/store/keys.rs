@@ -862,3 +862,334 @@ impl UserKeyStore {
         Ok(row)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::store::initialize_writer_connection;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn setup_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        initialize_writer_connection(&mut conn).await.unwrap();
+        sqlx::query(
+            "INSERT INTO enclave_public_keys (enclave_id, public_key, cached_at, expires_at, is_healthy) VALUES (1, 'pk1', 0, 9999999999, 1)",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        drop(conn);
+        pool
+    }
+
+    #[tokio::test]
+    async fn reserved_slot_and_user_key_crud_lifecycle() {
+        let pool = setup_pool().await;
+        let store = UserKeyStore;
+        let now = OffsetDateTime::now_utc();
+        let future = now.unix_timestamp() + 600;
+        let user_id = UserId::new_v7();
+        let slot_key = KeyId::new_v7();
+        let key1 = KeyId::new_v7();
+        let key2 = KeyId::new_v7();
+
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .reserve_key_slot(
+                    &mut conn,
+                    &ReserveKeySlotOwned {
+                        key_id: slot_key.clone(),
+                        user_id: user_id.clone(),
+                        enclave_id: EnclaveId::new(1),
+                        enclave_key_epoch: 1,
+                        expires_at: future,
+                        auth_pubkey: vec![2; 33],
+                    },
+                    now,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(store
+            .get_reserved_key_slot(&pool, &slot_key)
+            .await
+            .unwrap()
+            .is_some());
+
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .delete_reserved_key_slot(&mut conn, &slot_key)
+                .await
+                .unwrap();
+        }
+        assert!(store
+            .get_reserved_key_slot(&pool, &slot_key)
+            .await
+            .unwrap()
+            .is_none());
+
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            for kid in [&key1, &key2] {
+                store
+                    .store_user_key(
+                        &mut conn,
+                        &StoreUserKeyOwned {
+                            user_id: user_id.clone(),
+                            key_id: kid.clone(),
+                            enclave_id: EnclaveId::new(1),
+                            enclave_key_epoch: 1,
+                            encrypted_private_key: vec![0xAA; 32],
+                            auth_pubkey: vec![0x02; 33],
+                            origin_keygen_session_id: None,
+                        },
+                        now,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let by_key = store.get_user_key(&pool, &key1).await.unwrap().unwrap();
+        assert_eq!(by_key.key_id, key1);
+
+        let by_pair = store
+            .get_user_key_by_user_and_key(&pool, &user_id, &key1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_pair.key_id, key1);
+
+        let listed = store.list_user_keys(&pool, &user_id).await.unwrap();
+        assert_eq!(listed.len(), 2);
+
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            assert!(store
+                .delete_user_key(&mut conn, &user_id, &key1)
+                .await
+                .unwrap());
+            assert!(!store
+                .delete_user_key(&mut conn, &user_id, &key1)
+                .await
+                .unwrap());
+            assert!(!store
+                .delete_user_key(&mut conn, &user_id, &KeyId::new_v7())
+                .await
+                .unwrap());
+        }
+        assert!(store.get_user_key(&pool, &key1).await.unwrap().is_none());
+        assert_eq!(
+            store.list_user_keys(&pool, &user_id).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn single_signing_and_pending_key_lifecycles() {
+        let pool = setup_pool().await;
+        let store = UserKeyStore;
+        let now = OffsetDateTime::now_utc();
+        let future = now.unix_timestamp() + 600;
+        let user_id = UserId::new_v7();
+        let key_id = KeyId::new_v7();
+        let signing_id = SessionId::new_v7();
+
+        let user_key_id = {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .store_user_key(
+                    &mut conn,
+                    &StoreUserKeyOwned {
+                        user_id: user_id.clone(),
+                        key_id: key_id.clone(),
+                        enclave_id: EnclaveId::new(1),
+                        enclave_key_epoch: 1,
+                        encrypted_private_key: vec![0xBB; 32],
+                        auth_pubkey: vec![0x03; 33],
+                        origin_keygen_session_id: None,
+                    },
+                    now,
+                )
+                .await
+                .unwrap()
+        };
+
+        // Single signing lifecycle
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .create_single_signing_session(
+                    &mut conn,
+                    &CreateSingleSigningOwned {
+                        signing_session_id: signing_id.clone(),
+                        user_key_id,
+                        encrypted_message: b"msg".to_vec(),
+                        encrypted_session_secret: b"sec".to_vec(),
+                        signature_type: "schnorr_bip340".to_string(),
+                        approval_signature: vec![1; 64],
+                        approval_timestamp: now.unix_timestamp(),
+                        expires_at: future,
+                    },
+                    now,
+                )
+                .await
+                .unwrap();
+        }
+
+        let created = store
+            .get_single_signing_session(&pool, &signing_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(created.status_name, "pending");
+
+        let processable = store
+            .get_processable_single_signing_sessions(&pool, 10)
+            .await
+            .unwrap();
+        assert_eq!(processable.len(), 1);
+        assert_eq!(processable[0].signing_session_id, signing_id);
+
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .mark_single_signing_processing(&mut conn, &signing_id, now)
+                .await
+                .unwrap();
+        }
+        let processing = store
+            .get_single_signing_session(&pool, &signing_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(processing.status_name, "processing");
+
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .update_single_signing_result(&mut conn, &signing_id, Some("enc-sig"), None, now)
+                .await
+                .unwrap();
+        }
+        let completed = store
+            .get_single_signing_session(&pool, &signing_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed.status_name, "completed");
+        assert_eq!(completed.encrypted_signature.as_deref(), Some("enc-sig"));
+
+        // Pending key import lifecycle
+        let import_key = KeyId::new_v7();
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .create_pending_key_import(
+                    &mut conn,
+                    &CreatePendingKeyImportOwned {
+                        key_id: import_key.clone(),
+                        user_id: user_id.clone(),
+                        enclave_id: EnclaveId::new(1),
+                        enclave_key_epoch: 1,
+                        encrypted_private_key: vec![0xCC; 32],
+                        auth_pubkey: vec![0x02; 33],
+                        expires_at: future,
+                    },
+                    now,
+                )
+                .await
+                .unwrap();
+        }
+        let imp = store
+            .get_pending_key_import(&pool, &import_key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(imp.status_name, "pending");
+        assert_eq!(
+            store
+                .get_processable_pending_key_imports(&pool, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .mark_pending_key_import_processing(&mut conn, &import_key, now)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .get_pending_key_import(&pool, &import_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .status_name,
+            "processing"
+        );
+
+        // Pending key store lifecycle
+        let store_key = KeyId::new_v7();
+        let store_keygen_session = SessionId::new_v7();
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::query(
+                "INSERT INTO keygen_sessions (keygen_session_id, status_name, created_at, expires_at, expected_participants, status) VALUES (?, 'completed', ?, ?, '[]', '{}')",
+            )
+            .bind(&store_keygen_session)
+            .bind(now.unix_timestamp())
+            .bind(future)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            store
+                .create_pending_key_store(
+                    &mut conn,
+                    &CreatePendingKeyStoreOwned {
+                        key_id: store_key.clone(),
+                        user_id,
+                        keygen_session_id: store_keygen_session,
+                        enclave_id: EnclaveId::new(1),
+                        expires_at: future,
+                        authorization: "{}".to_string(),
+                    },
+                    now,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .get_processable_pending_key_stores(&pool, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            store
+                .fail_pending_key_store(&mut conn, &store_key, "enclave rejected", now)
+                .await
+                .unwrap();
+        }
+        let failed = store
+            .get_pending_key_store(&pool, &store_key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.status_name, "failed");
+        assert_eq!(failed.error_message.as_deref(), Some("enclave rejected"));
+    }
+}

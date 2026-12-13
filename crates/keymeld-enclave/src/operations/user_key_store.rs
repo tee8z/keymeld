@@ -522,4 +522,89 @@ mod tests {
         assert_eq!(restored.origin_keygen_session_id, Some(origin_session));
         assert_eq!(restored.created_at, 42);
     }
+
+    #[test]
+    fn store_key_slot_conflict_checks_each_field_and_tracks_counts() {
+        let store = UserKeyStore::new();
+        assert_eq!(store.key_count(), 0);
+        assert!(store.get_all_keys().is_empty());
+
+        let secp = Secp256k1::new();
+        let sk1 = SecretKey::from_byte_array([0x11; 32]).unwrap();
+        let sk2 = SecretKey::from_byte_array([0x22; 32]).unwrap();
+        let pk1 = PublicKey::from_secret_key(&secp, &sk1).serialize().to_vec();
+        let pk2 = PublicKey::from_secret_key(&secp, &sk2).serialize().to_vec();
+        let auth1 = auth_key(&sk1);
+        let auth2 = auth_key(&sk2);
+
+        let user_id = UserId::new_v7();
+        let k1 = KeyId::new_v7();
+        let k2 = KeyId::new_v7();
+        store
+            .store_key(
+                user_id.clone(),
+                k1.clone(),
+                KeyMaterial::new(sk1.secret_bytes().to_vec()),
+                auth1.clone(),
+                None,
+                1,
+            )
+            .unwrap();
+        assert_eq!(store.key_count(), 1);
+        store
+            .store_key(
+                user_id.clone(),
+                k2,
+                KeyMaterial::new(sk2.secret_bytes().to_vec()),
+                auth2.clone(),
+                None,
+                2,
+            )
+            .unwrap();
+        assert_eq!(store.key_count(), 2);
+        assert_eq!(store.get_all_keys().len(), 2);
+
+        // Exact idempotent re-store succeeds.
+        store
+            .store_key(
+                user_id.clone(),
+                k1.clone(),
+                KeyMaterial::new(sk1.secret_bytes().to_vec()),
+                auth1.clone(),
+                None,
+                1,
+            )
+            .unwrap();
+
+        // Single-field slot conflicts must each be rejected independently.
+        for (slot_pk, slot_auth, slot_origin) in [
+            (pk2, auth1.clone(), None),
+            (pk1.clone(), auth2, None),
+            (pk1, auth1.clone(), Some(SessionId::new_v7())),
+        ] {
+            let conflict_store = UserKeyStore::new();
+            conflict_store.keys.insert(
+                (user_id.clone(), k1.clone()),
+                UserKeyEntry {
+                    key_id: k1.clone(),
+                    user_id: user_id.clone(),
+                    private_key: KeyMaterial::new(sk1.secret_bytes().to_vec()),
+                    public_key: slot_pk,
+                    auth_pubkey: slot_auth,
+                    origin_keygen_session_id: slot_origin,
+                    created_at: 1,
+                },
+            );
+            assert!(conflict_store
+                .store_key(
+                    user_id.clone(),
+                    k1.clone(),
+                    KeyMaterial::new(sk1.secret_bytes().to_vec()),
+                    auth1.clone(),
+                    None,
+                    1,
+                )
+                .is_err());
+        }
+    }
 }

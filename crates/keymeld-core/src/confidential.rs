@@ -538,8 +538,20 @@ mod tests {
         assert!(envelope.validate_bounds().is_ok());
         envelope.ciphertext = "00".repeat(MAX_CIPHERTEXT_BYTES + 1);
         assert!(envelope.validate_bounds().is_err());
+        assert_eq!(MAX_PLAINTEXT_BYTES, 16 * 1024 * 1024);
         assert_eq!(MAX_CIPHERTEXT_BYTES, MAX_PLAINTEXT_BYTES + 512);
         assert_eq!(MAX_WIRE_BYTES, MAX_CIPHERTEXT_BYTES * 2 + 1024);
+
+        // Reject nil opaque_route_id, empty ciphertext, odd hex, and non-hex ciphertext.
+        let mut nil_route = request().encrypt().unwrap();
+        nil_route.opaque_route_id = Uuid::nil();
+        assert!(nil_route.validate_bounds().is_err());
+
+        for bad_ct in [String::new(), "000".to_string(), "zz".to_string()] {
+            let mut bad = request().encrypt().unwrap();
+            bad.ciphertext = bad_ct;
+            assert!(bad.validate_bounds().is_err());
+        }
 
         // Reject malformed correlation_id (uppercase, wrong length, non-hex).
         for bad_corr in ["A".repeat(64), "a".repeat(63), "z".repeat(64)] {
@@ -551,21 +563,29 @@ mod tests {
 
     #[test]
     fn confidential_request_and_response_enforce_route_header_key_and_plaintext_bounds() {
-        // ConfidentialRequest::verify rejects a nil opaque_route_id.
+        // ConfidentialRequest::verify rejects a properly signed nil opaque_route_id
+        // and rejects a mismatched expected enclave_public_key.
         let mut req = request();
+        assert!(req
+            .verify(&req.header, &public(9), req.enclave_key_epoch)
+            .is_err());
         req.header.opaque_route_id = Uuid::nil();
+        req.header.correlation_id = hex::encode(req.correlation_commitment().unwrap());
+        let sig = sign_authorization(&[3; 32], "confidential-request-v1", &req.payload()).unwrap();
+        req.signature = sig;
         assert!(req
             .verify(&req.header, &req.enclave_public_key, req.enclave_key_epoch)
             .is_err());
 
-        // ConfidentialResponse::decrypt rejects mismatched outer envelope header.
+        // ConfidentialResponse::decrypt rejects mismatched outer envelope header even when
+        // decryption and signature verification would otherwise succeed.
         let valid_req = request();
+        let response_secret = SecretKey::from_byte_array([4; 32]).unwrap();
         let outcome = Outcome::new(
             valid_req.command.clone(),
             EnclaveOutcome::System(SystemOutcome::Success),
         );
-        let mut resp_env = ConfidentialResponse::encrypt(&valid_req, outcome, &[1; 32]).unwrap();
-        let response_secret = SecretKey::from_byte_array([3; 32]).unwrap();
+        let mut resp_env = ConfidentialResponse::encrypt(&valid_req, outcome, &[2; 32]).unwrap();
         resp_env.destination_enclave = EnclaveId::new(99);
         assert!(ConfidentialResponse::decrypt(&resp_env, &valid_req, &response_secret).is_err());
 
@@ -583,13 +603,51 @@ mod tests {
             signature: Vec::new(),
         };
         let sig =
-            sign_authorization(&[1; 32], "confidential-response-v1", &resp_obj.payload()).unwrap();
+            sign_authorization(&[2; 32], "confidential-response-v1", &resp_obj.payload()).unwrap();
         resp_obj.signature = sig;
         let forged_key_env = encrypt(&resp_obj.header, &wrong_pub, &resp_obj).unwrap();
         assert!(ConfidentialResponse::decrypt(&forged_key_env, &valid_req, &wrong_secret).is_err());
 
-        // decrypt rejects plaintext exceeding MAX_PLAINTEXT_BYTES even if ciphertext fits MAX_CIPHERTEXT_BYTES.
-        let oversized_plaintext = vec![b' '; MAX_PLAINTEXT_BYTES + 2];
+        // ConfidentialResponse::decrypt rejects an outcome with a mismatched command_id even when
+        // all headers, request_digest, keys, and enclave signature are valid.
+        let mut wrong_id_cmd = valid_req.command.clone();
+        wrong_id_cmd.command_id = Uuid::now_v7();
+        let mut wrong_id_resp = ConfidentialResponse {
+            header: valid_req.header.clone(),
+            request_digest: valid_req.digest().unwrap(),
+            response_public_key: valid_req.response_public_key.clone(),
+            outcome: Outcome::new(wrong_id_cmd, EnclaveOutcome::System(SystemOutcome::Success)),
+            signature: Vec::new(),
+        };
+        let sig = sign_authorization(
+            &[2; 32],
+            "confidential-response-v1",
+            &wrong_id_resp.payload(),
+        )
+        .unwrap();
+        wrong_id_resp.signature = sig;
+        let wrong_id_env = encrypt(
+            &wrong_id_resp.header,
+            &valid_req.response_public_key,
+            &wrong_id_resp,
+        )
+        .unwrap();
+        assert!(
+            ConfidentialResponse::decrypt(&wrong_id_env, &valid_req, &response_secret).is_err()
+        );
+
+        // Exact MAX_PLAINTEXT_BYTES succeeds for both encrypt and decrypt; +1 fails encrypt;
+        // valid JSON at MAX_PLAINTEXT_BYTES + 2 fails decrypt.
+        let exact_str = "a".repeat(MAX_PLAINTEXT_BYTES - 2);
+        let exact_env = encrypt(&valid_req.header, &public(4), &exact_str).unwrap();
+        let decrypted_exact: String = decrypt(&exact_env, &response_secret).unwrap();
+        assert_eq!(decrypted_exact.len(), MAX_PLAINTEXT_BYTES - 2);
+
+        let too_big_str = "a".repeat(MAX_PLAINTEXT_BYTES - 1);
+        assert!(encrypt(&valid_req.header, &public(4), &too_big_str).is_err());
+
+        let mut oversized_plaintext = vec![b' '; MAX_PLAINTEXT_BYTES];
+        oversized_plaintext.extend_from_slice(b"{}");
         let ct = SecureCrypto::ecies_encrypt(
             &PublicKey::from_secret_key(&Secp256k1::new(), &response_secret),
             &oversized_plaintext,

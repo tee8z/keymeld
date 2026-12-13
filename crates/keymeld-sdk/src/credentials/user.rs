@@ -352,4 +352,122 @@ mod tests {
         assert_eq!(parts[2].len(), 32);
         assert_eq!(parts[3].len(), 128);
     }
+
+    fn registration_context(
+        creds: &UserCredentials,
+        session_id: keymeld_core::SessionId,
+    ) -> keymeld_core::authorization::RegistrationContext {
+        let auth_pubkey = creds
+            .derive_session_auth_pubkey(&session_id.to_string())
+            .unwrap();
+        keymeld_core::authorization::RegistrationContext {
+            keygen_session_id: session_id,
+            manifest_hash: vec![0xAB; 32],
+            user_id: keymeld_core::UserId::new_v7(),
+            enclave_id: keymeld_core::EnclaveId::from(1),
+            enclave_key_epoch: 1,
+            public_key: creds.public_key_bytes(),
+            auth_pubkey,
+            require_signing_approval: false,
+        }
+    }
+
+    #[test]
+    fn prepare_deposit_registration_roundtrips_for_enclave() {
+        let creds = UserCredentials::from_private_key(&[0x33u8; 32]).unwrap();
+        let (enclave_sk, enclave_pk) = SecureCrypto::generate_enclave_keypair().unwrap();
+        let enclave_pk_hex = hex::encode(enclave_pk.serialize());
+        let ctx = registration_context(&creds, keymeld_core::SessionId::new_v7());
+
+        let sealed_hex = creds
+            .prepare_deposit_registration(ctx.clone(), &enclave_pk_hex)
+            .unwrap();
+        let plaintext =
+            SecureCrypto::ecies_decrypt(&enclave_sk, &hex::decode(&sealed_hex).unwrap()).unwrap();
+        let envelope: keymeld_core::authorization::RegistrationEnvelope =
+            serde_json::from_slice(&plaintext).unwrap();
+
+        assert!(envelope.deposit);
+        assert!(envelope.escrow.is_none());
+        assert_eq!(envelope.context, ctx);
+        assert_eq!(envelope.private_key, creds.private_key_bytes().to_vec());
+    }
+
+    #[cfg(feature = "escrow")]
+    #[test]
+    fn prepare_registration_and_deposit_with_escrow_roundtrip_for_enclave() {
+        use keymeld_core::escrow::{
+            Action, ActionGrant, ApplicationContext, Condition, EscrowContext, EscrowPolicy,
+            EscrowRegistration, Permission, PreparationPolicy, PublicKeyBytes, Recipient,
+            Repetition, SignedEscrowPolicy, SCHEMA_VERSION,
+        };
+        use std::collections::BTreeMap;
+
+        let creds = UserCredentials::from_private_key(&[0x44u8; 32]).unwrap();
+        let (enclave_sk, enclave_pk) = SecureCrypto::generate_enclave_keypair().unwrap();
+        let enclave_pk_hex = hex::encode(enclave_pk.serialize());
+        let session_id = keymeld_core::SessionId::new_v7();
+        let ctx = registration_context(&creds, session_id.clone());
+
+        let make_escrow = || {
+            let pk = PublicKeyBytes::new(&creds.public_key_bytes()).unwrap();
+            let policy = EscrowPolicy {
+                schema_version: SCHEMA_VERSION,
+                context: EscrowContext {
+                    keygen_session_id: session_id.clone(),
+                    user_id: ctx.user_id.clone(),
+                    escrow_id: uuid::Uuid::now_v7(),
+                    manifest_digest: [0xAB; 32],
+                    application: ApplicationContext::commit("test_app".into(), 1, b"spec").unwrap(),
+                },
+                participant_public_key: pk.clone(),
+                verifier: None,
+                secrets: BTreeMap::new(),
+                grants: BTreeMap::from([(
+                    "release_key".to_string(),
+                    ActionGrant {
+                        preparation: PreparationPolicy::Single,
+                        repetition: Repetition::Once,
+                        unbound: false,
+                        condition: Condition::Unconditional,
+                        operation: Permission::Exact {
+                            action: Action::ReleaseSigningKey {
+                                public_key: pk.clone(),
+                                recipient: Recipient {
+                                    encryption_public_key: pk,
+                                },
+                            },
+                        },
+                    },
+                )]),
+            };
+            let signed = SignedEscrowPolicy::sign(policy, &creds.private_key_bytes()).unwrap();
+            EscrowRegistration {
+                policy: signed,
+                secrets: BTreeMap::new(),
+            }
+        };
+
+        let sealed_reg = creds
+            .prepare_registration_with_escrow(ctx.clone(), &enclave_pk_hex, make_escrow())
+            .unwrap();
+        let plain_reg =
+            SecureCrypto::ecies_decrypt(&enclave_sk, &hex::decode(&sealed_reg).unwrap()).unwrap();
+        let env_reg: keymeld_core::authorization::RegistrationEnvelope =
+            serde_json::from_slice(&plain_reg).unwrap();
+        assert!(!env_reg.deposit);
+        assert!(env_reg.escrow.is_some());
+        assert_eq!(env_reg.context, ctx);
+
+        let sealed_dep = creds
+            .prepare_deposit_registration_with_escrow(ctx.clone(), &enclave_pk_hex, make_escrow())
+            .unwrap();
+        let plain_dep =
+            SecureCrypto::ecies_decrypt(&enclave_sk, &hex::decode(&sealed_dep).unwrap()).unwrap();
+        let env_dep: keymeld_core::authorization::RegistrationEnvelope =
+            serde_json::from_slice(&plain_dep).unwrap();
+        assert!(env_dep.deposit);
+        assert!(env_dep.escrow.is_some());
+        assert_eq!(env_dep.context, ctx);
+    }
 }

@@ -215,6 +215,22 @@ mod tests {
                 &public([1; 32]),
                 challenge.enclave_id,
                 &challenge.boot_id,
+                signed.command.created_at + Duration::from_secs(COMMAND_MAX_AGE_SECONDS)
+            )
+            .is_ok());
+        assert!(signed
+            .verify(
+                &public([1; 32]),
+                challenge.enclave_id,
+                &challenge.boot_id,
+                signed.command.created_at - Duration::from_secs(COMMAND_MAX_FUTURE_SECONDS)
+            )
+            .is_ok());
+        assert!(signed
+            .verify(
+                &public([1; 32]),
+                challenge.enclave_id,
+                &challenge.boot_id,
                 now + Duration::from_secs(301)
             )
             .is_err());
@@ -256,6 +272,22 @@ mod tests {
         let mut another = request.clone();
         another.command.command_id = uuid::Uuid::now_v7();
         assert!(outcome.verify(&another, &challenge.public_key).is_err());
+        let mut same_id_diff_cmd = request.clone();
+        same_id_diff_cmd.command.command = EnclaveCommand::System(SystemCommand::GetPublicInfo);
+        assert!(outcome
+            .verify(&same_id_diff_cmd, &challenge.public_key)
+            .is_err());
+        let mut wrong_id_cmd = request.command.clone();
+        wrong_id_cmd.command_id = uuid::Uuid::now_v7();
+        let wrong_id_outcome = SignedOutcome::sign(
+            &request,
+            Outcome::new(wrong_id_cmd, EnclaveOutcome::System(SystemOutcome::Pong)),
+            &[2; 32],
+        )
+        .unwrap();
+        assert!(wrong_id_outcome
+            .verify(&request, &challenge.public_key)
+            .is_err());
         let mut tampered = outcome;
         tampered.outcome.response = EnclaveOutcome::System(SystemOutcome::Success);
         assert!(tampered.verify(&request, &challenge.public_key).is_err());

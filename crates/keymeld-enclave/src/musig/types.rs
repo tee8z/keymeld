@@ -123,3 +123,30 @@ impl SessionMetadata {
         self.batch_items.len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_count_returns_batch_item_len() {
+        let mut meta =
+            SessionMetadata::new(SessionId::new_v7(), vec![], Some(1), TaprootTweak::None);
+        assert_eq!(meta.item_count(), 0);
+        for _ in 0..2 {
+            let id = Uuid::now_v7();
+            meta.batch_items.insert(
+                id,
+                BatchItemData {
+                    batch_item_id: id,
+                    message: vec![1; 32],
+                    adaptor_configs: vec![],
+                    adaptor_final_signatures: BTreeMap::new(),
+                    taproot_tweak: TaprootTweak::None,
+                    subset_id: None,
+                },
+            );
+        }
+        assert_eq!(meta.item_count(), 2);
+    }
+}

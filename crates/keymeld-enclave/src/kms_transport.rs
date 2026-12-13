@@ -354,4 +354,52 @@ mod tests {
         assert!(response.is_err(), "Foreign KMS response accepted");
         server.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn validates_aws_cn_partition_mrk_key_ids_and_development_client_branch() {
+        let cn_key =
+            "arn:aws-cn:kms:cn-north-1:123456789012:key/12345678-1234-1234-1234-123456789abc";
+        let cn_target = KmsTarget::validate("aws-kms", cn_key, Some("cn-north-1"), false).unwrap();
+        assert_eq!(
+            cn_target.endpoint,
+            "https://kms.cn-north-1.amazonaws.com.cn"
+        );
+
+        let mrk_valid =
+            "arn:aws:kms:us-west-2:123456789012:key/mrk-0123456789abcdef0123456789abcdef";
+        assert!(KmsTarget::validate("aws-kms", mrk_valid, Some("us-west-2"), false).is_ok());
+
+        let mrk_short =
+            "arn:aws:kms:us-west-2:123456789012:key/mrk-0123456789abcdef0123456789abcde";
+        assert!(KmsTarget::validate("aws-kms", mrk_short, Some("us-west-2"), false).is_err());
+
+        let mrk_non_hex =
+            "arn:aws:kms:us-west-2:123456789012:key/mrk-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+        assert!(KmsTarget::validate("aws-kms", mrk_non_hex, Some("us-west-2"), false).is_err());
+
+        // configure_client attaches the pinned AWS HTTPS client iff !development.
+        let prod_target = KmsTarget::validate("aws-kms", KEY, Some("us-west-2"), false).unwrap();
+        let prod_client = prod_target
+            .configure_client(aws_sdk_kms::config::Builder::new().behavior_version_latest())
+            .unwrap();
+        assert!(prod_client.config().http_client().is_some());
+
+        let dev_target =
+            KmsTarget::validate("http://127.0.0.1:1", "alias/dev", Some("us-west-2"), true)
+                .unwrap();
+        let dev_client = dev_target
+            .configure_client(aws_sdk_kms::config::Builder::new().behavior_version_latest())
+            .unwrap();
+        assert!(dev_client.config().http_client().is_none());
+
+        // In development mode, client() skips the live describe_key network round-trip.
+        let built = tokio::time::timeout(std::time::Duration::from_secs(5), dev_target.client())
+            .await
+            .expect("dev client() must not block on network")
+            .expect("dev client() must succeed without calling describe_key");
+        assert_eq!(
+            built.config().region().map(AsRef::as_ref),
+            Some("us-west-2")
+        );
+    }
 }

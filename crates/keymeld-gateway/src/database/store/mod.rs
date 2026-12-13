@@ -57,3 +57,25 @@ pub(crate) async fn check_integrity(pool: &SqlitePool) -> Result<(), ApiError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_timestamp_u64_converts_positive_and_rejects_negative() {
+        let ts = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        assert_eq!(unix_timestamp_u64(ts).unwrap(), 1_700_000_000);
+
+        let before_epoch = OffsetDateTime::from_unix_timestamp(-1).unwrap();
+        assert!(unix_timestamp_u64(before_epoch).is_err());
+    }
+
+    #[tokio::test]
+    async fn check_integrity_succeeds_on_valid_pool_and_errors_on_closed_pool() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        check_integrity(&pool).await.unwrap();
+        pool.close().await;
+        assert!(check_integrity(&pool).await.is_err());
+    }
+}

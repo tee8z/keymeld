@@ -179,3 +179,47 @@ pub fn prepare(
     let envelope = request.encrypt()?;
     Ok(PreparedConfidentialCommand { envelope, request })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keymeld_core::{
+        crypto::SecureCrypto,
+        protocol::{EnclaveCommand, SystemCommand},
+    };
+
+    #[test]
+    fn pinned_enclave_accessors_and_prepared_command_validation() {
+        let (_, pubkey) = SecureCrypto::generate_enclave_keypair().unwrap();
+        let pubkey_bytes = pubkey.serialize().to_vec();
+        let pinned =
+            PinnedEnclave::dangerous_unattested(EnclaveId::from(7), pubkey_bytes.clone(), 5)
+                .unwrap();
+
+        assert_eq!(pinned.enclave_id(), EnclaveId::from(7));
+        assert_eq!(pinned.key_epoch(), 5);
+        assert_eq!(pinned.public_key(), pubkey_bytes.as_slice());
+
+        let authority = AuthorizationCredentials::from_secret(&[0x11; 32]).unwrap();
+        let response_key = AuthorizationCredentials::from_secret(&[0x22; 32]).unwrap();
+        let prepared = prepare(
+            &pinned,
+            Uuid::now_v7(),
+            Command::new(EnclaveCommand::System(SystemCommand::Ping)),
+            &authority,
+            &response_key,
+        )
+        .unwrap();
+
+        prepared.validate(&pinned).unwrap();
+
+        let wrong_enclave =
+            PinnedEnclave::dangerous_unattested(EnclaveId::from(8), pubkey_bytes.clone(), 5)
+                .unwrap();
+        assert!(prepared.validate(&wrong_enclave).is_err());
+
+        let wrong_epoch =
+            PinnedEnclave::dangerous_unattested(EnclaveId::from(7), pubkey_bytes, 6).unwrap();
+        assert!(prepared.validate(&wrong_epoch).is_err());
+    }
+}

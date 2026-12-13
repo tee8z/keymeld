@@ -900,4 +900,363 @@ mod tests {
         assert!(published["enclaves"][0].get("active_sessions").is_none());
         assert!(published["enclaves"][0].get("uptime_seconds").is_none());
     }
+
+    fn pubkey_for(byte: u8) -> ([u8; 32], Vec<u8>) {
+        let secret = [byte; 32];
+        let sk = secp256k1::SecretKey::from_byte_array(secret).unwrap();
+        let pk = sk.public_key(secp256k1::SECP256K1).serialize().to_vec();
+        (secret, pk)
+    }
+
+    fn valid_reserve_request() -> (ReserveKeygenSessionRequest, [u8; 32]) {
+        let session_id = SessionId::new_v7();
+        let coord = UserId::new_v7();
+        let peer = UserId::new_v7();
+        let (creator_sk, creator_pk) = pubkey_for(1);
+        let (_, signing_pk) = pubkey_for(2);
+        let (_, session_pk) = pubkey_for(3);
+        let (_, coord_slot_pk) = pubkey_for(4);
+        let (_, peer_slot_pk) = pubkey_for(5);
+
+        let subset = SubsetDefinition::with_id(Uuid::now_v7(), vec![coord.clone(), peer.clone()]);
+        let manifest = SessionAuthorizationManifest {
+            keygen_session_id: session_id.clone(),
+            coordinator_user_id: coord.clone(),
+            creator_pubkey: creator_pk,
+            signing_pubkey: signing_pk,
+            session_public_key: session_pk,
+            participant_verifiers: BTreeMap::from([
+                (coord.clone(), coord_slot_pk),
+                (peer.clone(), peer_slot_pk),
+            ]),
+            timeout_secs: 300,
+            max_signing_sessions: Some(5),
+            encrypted_taproot_tweak: "tweak-hex".into(),
+            subset_definitions: vec![subset.clone().into()],
+            deposit_scope: None,
+        };
+        let signed = SignedSessionManifest::sign(manifest, &creator_sk).unwrap();
+        let request = ReserveKeygenSessionRequest {
+            authorization_manifest: signed,
+            keygen_session_id: session_id,
+            coordinator_user_id: coord.clone(),
+            expected_participants: vec![coord, peer],
+            timeout_secs: 300,
+            max_signing_sessions: Some(5),
+            encrypted_taproot_tweak: "tweak-hex".into(),
+            subset_definitions: vec![subset],
+        };
+        (request, creator_sk)
+    }
+
+    #[test]
+    fn subset_id_and_signing_mode_accessors() {
+        let id = Uuid::now_v7();
+        let subset = SubsetDefinition::with_id(id, vec![UserId::new_v7(), UserId::new_v7()]);
+        assert_eq!(subset.id(), id);
+
+        let regular = SigningMode::Regular {
+            encrypted_message: "reg-msg".into(),
+        };
+        assert_eq!(regular.encrypted_message(), "reg-msg");
+        assert_eq!(regular.encrypted_adaptor_configs(), None);
+
+        let adaptor = SigningMode::Adaptor {
+            encrypted_message: "adp-msg".into(),
+            encrypted_adaptor_configs: "adp-cfg".into(),
+        };
+        assert_eq!(adaptor.encrypted_message(), "adp-msg");
+        assert_eq!(adaptor.encrypted_adaptor_configs(), Some("adp-cfg"));
+    }
+
+    #[test]
+    fn initialize_keygen_authorization_verify_and_validate() {
+        let (reserve, creator_sk) = valid_reserve_request();
+        let (_, coord_pk) = pubkey_for(10);
+        let (_, session_pk) = pubkey_for(11);
+        let (_, enclave_pk) = pubkey_for(12);
+        let (_, wrong_pk) = pubkey_for(13);
+
+        let recipient_auth = EnclaveRecipientAuthorization::sign(
+            &reserve.authorization_manifest,
+            BTreeMap::from([
+                (reserve.expected_participants[0].clone(), EnclaveId::from(1)),
+                (reserve.expected_participants[1].clone(), EnclaveId::from(1)),
+            ]),
+            BTreeMap::from([(EnclaveId::from(1), enclave_pk)]),
+            &creator_sk,
+        )
+        .unwrap();
+
+        let mut req = InitializeKeygenSessionRequest {
+            recipient_authorization: recipient_auth,
+            authorization_signature: Vec::new(),
+            coordinator_pubkey: coord_pk,
+            session_public_key: session_pk,
+            encrypted_session_secret: "secret-hex".into(),
+            encrypted_session_data: "data-hex".into(),
+            enclave_key_epoch: 1,
+        };
+        req.sign_authorization(&reserve.keygen_session_id, &creator_sk)
+            .unwrap();
+
+        let creator_pk = &reserve.authorization_manifest.manifest.creator_pubkey;
+        req.verify_authorization(&reserve.keygen_session_id, creator_pk)
+            .unwrap();
+        assert!(req
+            .verify_authorization(&reserve.keygen_session_id, &wrong_pk)
+            .is_err());
+        assert!(req
+            .verify_authorization(&SessionId::new_v7(), creator_pk)
+            .is_err());
+
+        validate_initialize_keygen_session_request(&req).unwrap();
+        let mut empty_secret = req.clone();
+        empty_secret.encrypted_session_secret.clear();
+        assert!(validate_initialize_keygen_session_request(&empty_secret).is_err());
+    }
+
+    #[test]
+    fn create_signing_request_enclave_batch_items_and_validation() {
+        let (signing_sk, _) = pubkey_for(20);
+        let keygen_id = SessionId::new_v7();
+        let signing_id = SessionId::new_v7();
+        let subset_id = Uuid::now_v7();
+        let item = SigningBatchItem::new(
+            vec![0xAA; 32],
+            "tweak".into(),
+            SigningMode::Adaptor {
+                encrypted_message: "enc-msg".into(),
+                encrypted_adaptor_configs: "enc-cfg".into(),
+            },
+        )
+        .with_subset(subset_id);
+        let enclave_item = item.to_enclave_batch_item();
+        let auth = SigningAuthorization::sign(
+            &signing_sk,
+            &keygen_id,
+            &signing_id,
+            120,
+            std::slice::from_ref(&enclave_item),
+        )
+        .unwrap();
+        let req = CreateSigningSessionRequest {
+            signing_authorization: auth,
+            signing_session_id: signing_id,
+            keygen_session_id: keygen_id,
+            timeout_secs: 120,
+            batch_items: vec![item.clone()],
+        };
+
+        let items = req.enclave_batch_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].batch_item_id, item.batch_item_id);
+        assert_eq!(items[0].encrypted_message, "enc-msg");
+        assert_eq!(
+            items[0].encrypted_adaptor_configs.as_deref(),
+            Some("enc-cfg")
+        );
+        assert_eq!(items[0].subset_id, Some(subset_id));
+
+        validate_create_signing_session_request(&req).unwrap();
+        let mut zero_timeout = req.clone();
+        zero_timeout.timeout_secs = 0;
+        assert!(validate_create_signing_session_request(&zero_timeout).is_err());
+    }
+
+    #[test]
+    fn auth_scope_digests_are_hex_and_input_sensitive() {
+        let (_, auth_pk) = pubkey_for(30);
+        let req1 = ReserveKeySlotRequest {
+            key_id: KeyId::new_v7(),
+            user_id: UserId::new_v7(),
+            auth_pubkey: auth_pk.clone(),
+        };
+        let req2 = ReserveKeySlotRequest {
+            key_id: KeyId::new_v7(),
+            user_id: req1.user_id.clone(),
+            auth_pubkey: auth_pk,
+        };
+        let scope1 = req1.auth_scope().unwrap();
+        let scope2 = req2.auth_scope().unwrap();
+        assert_eq!(
+            scope1,
+            hex::encode(
+                keymeld_core::authorization::authorization_digest("reserve-user-key", &req1)
+                    .unwrap()
+            )
+        );
+        assert_eq!(scope1.len(), 64);
+        assert_ne!(scope1, scope2);
+
+        let sign1 = SignSingleRequest {
+            user_id: UserId::new_v7(),
+            key_id: KeyId::new_v7(),
+            encrypted_message: "msg1".into(),
+            signature_type: SignatureType::SchnorrBip340,
+            encrypted_session_secret: "sec1".into(),
+            approval_signature: vec![1; 64],
+            approval_timestamp: 1_700_000_000,
+        };
+        let sign_scope = sign1.auth_scope().unwrap();
+        assert_eq!(
+            sign_scope,
+            hex::encode(
+                keymeld_core::authorization::authorization_digest("sign-single", &sign1).unwrap()
+            )
+        );
+        assert_eq!(sign_scope.len(), 64);
+    }
+
+    #[test]
+    fn validate_reserve_keygen_checks_every_manifest_field() {
+        let (valid, _) = valid_reserve_request();
+        validate_reserve_keygen_session_request(&valid).unwrap();
+
+        // Tampered manifest signature
+        let mut bad_sig = valid.clone();
+        bad_sig.authorization_manifest.signature[0] ^= 0xFF;
+        assert!(validate_reserve_keygen_session_request(&bad_sig).is_err());
+
+        // 1. Duplicate participant in expected_participants (set still equals verifiers)
+        let mut dup_participant = valid.clone();
+        dup_participant
+            .expected_participants
+            .push(valid.expected_participants[0].clone());
+        assert!(validate_reserve_keygen_session_request(&dup_participant).is_err());
+
+        // 2. Different participant set (same len, no dupes)
+        let mut wrong_participants = valid.clone();
+        wrong_participants.expected_participants[1] = UserId::new_v7();
+        assert!(validate_reserve_keygen_session_request(&wrong_participants).is_err());
+
+        // 3. Different keygen_session_id
+        let mut wrong_session = valid.clone();
+        wrong_session.keygen_session_id = SessionId::new_v7();
+        assert!(validate_reserve_keygen_session_request(&wrong_session).is_err());
+
+        // 4. Different coordinator_user_id
+        let mut wrong_coord = valid.clone();
+        wrong_coord.coordinator_user_id = valid.expected_participants[1].clone();
+        assert!(validate_reserve_keygen_session_request(&wrong_coord).is_err());
+
+        // 5. Different timeout_secs
+        let mut wrong_timeout = valid.clone();
+        wrong_timeout.timeout_secs = 301;
+        assert!(validate_reserve_keygen_session_request(&wrong_timeout).is_err());
+
+        // 6. Different max_signing_sessions
+        let mut wrong_max = valid.clone();
+        wrong_max.max_signing_sessions = Some(6);
+        assert!(validate_reserve_keygen_session_request(&wrong_max).is_err());
+
+        // 7. Different encrypted_taproot_tweak
+        let mut wrong_tweak = valid.clone();
+        wrong_tweak.encrypted_taproot_tweak = "other-tweak".into();
+        assert!(validate_reserve_keygen_session_request(&wrong_tweak).is_err());
+
+        // 8. Different subset_definitions
+        let mut wrong_subsets = valid.clone();
+        wrong_subsets.subset_definitions.clear();
+        assert!(validate_reserve_keygen_session_request(&wrong_subsets).is_err());
+    }
+
+    #[test]
+    fn validate_subset_definitions_enforces_bounds_and_uniqueness() {
+        let u1 = UserId::new_v7();
+        let u2 = UserId::new_v7();
+        let u3 = UserId::new_v7();
+        let expected = vec![u1.clone(), u2.clone(), u3.clone()];
+
+        // Valid subsets of size 2 and 3
+        let two_member = SubsetDefinition::new(vec![u1.clone(), u2.clone()]);
+        let three_member = SubsetDefinition::new(vec![u1.clone(), u2.clone(), u3.clone()]);
+        validate_subset_definitions(&[two_member.clone(), three_member], &expected).unwrap();
+
+        // Exact MAX_SUBSET_DEFINITIONS passes; MAX + 1 fails
+        let exact_max: Vec<SubsetDefinition> = (0..MAX_SUBSET_DEFINITIONS)
+            .map(|_| SubsetDefinition::new(vec![u1.clone(), u2.clone()]))
+            .collect();
+        validate_subset_definitions(&exact_max, &expected).unwrap();
+
+        let mut over_max = exact_max;
+        over_max.push(SubsetDefinition::new(vec![u1.clone(), u2.clone()]));
+        assert!(validate_subset_definitions(&over_max, &expected).is_err());
+
+        // Duplicate subset_id fails
+        let dup_id = SubsetDefinition::with_id(two_member.subset_id, vec![u1.clone(), u3.clone()]);
+        assert!(validate_subset_definitions(&[two_member, dup_id], &expected).is_err());
+
+        // Fewer than 2 participants fails
+        let single_member = SubsetDefinition::new(vec![u1.clone()]);
+        assert!(validate_subset_definitions(&[single_member], &expected).is_err());
+
+        // Unknown participant fails
+        let unknown_member = SubsetDefinition::new(vec![u1.clone(), UserId::new_v7()]);
+        assert!(validate_subset_definitions(&[unknown_member], &expected).is_err());
+
+        // Duplicate participant within a subset fails
+        let dup_user = SubsetDefinition::new(vec![u1.clone(), u1]);
+        assert!(validate_subset_definitions(&[dup_user], &expected).is_err());
+    }
+
+    #[test]
+    fn validate_register_participant_and_batch_signing_requests() {
+        let (slot_sk, _) = pubkey_for(40);
+        let (_, pk) = pubkey_for(41);
+        let (_, auth_pk) = pubkey_for(42);
+        let session_id = SessionId::new_v7();
+        let user_id = UserId::new_v7();
+        let ctx = RegistrationContext {
+            keygen_session_id: session_id.clone(),
+            manifest_hash: vec![1; 32],
+            user_id: user_id.clone(),
+            enclave_id: EnclaveId::from(1),
+            enclave_key_epoch: 1,
+            public_key: pk.clone(),
+            auth_pubkey: auth_pk.clone(),
+            require_signing_approval: false,
+        };
+        let reg_auth = RegistrationAuthorization::sign(&slot_sk, ctx, "aabb").unwrap();
+        let req = RegisterKeygenParticipantRequest {
+            registration_authorization: reg_auth,
+            keygen_session_id: session_id,
+            user_id,
+            encrypted_private_key: "aabb".into(),
+            public_key: pk,
+            encrypted_session_data: "ccdd".into(),
+            enclave_public_key: "eeff".into(),
+            enclave_key_epoch: 1,
+            require_signing_approval: false,
+            auth_pubkey: auth_pk,
+        };
+        validate_register_keygen_participant_request(&req, "sig").unwrap();
+        assert!(validate_register_keygen_participant_request(&req, "").is_err());
+        let mut empty_key = req.clone();
+        empty_key.encrypted_private_key.clear();
+        assert!(validate_register_keygen_participant_request(&empty_key, "sig").is_err());
+
+        // Batch signing validation
+        let make_item = || {
+            SigningBatchItem::new(
+                vec![0x11; 32],
+                "tweak".into(),
+                SigningMode::Regular {
+                    encrypted_message: "msg".into(),
+                },
+            )
+        };
+        assert!(validate_batch_signing_request(&[]).is_err());
+        validate_batch_signing_request(&[make_item()]).unwrap();
+
+        let exact_max: Vec<SigningBatchItem> = (0..MAX_BATCH_SIZE).map(|_| make_item()).collect();
+        validate_batch_signing_request(&exact_max).unwrap();
+
+        let mut over_max = exact_max;
+        over_max.push(make_item());
+        assert!(validate_batch_signing_request(&over_max).is_err());
+
+        let item = make_item();
+        assert!(validate_batch_signing_request(&[item.clone(), item]).is_err());
+    }
 }

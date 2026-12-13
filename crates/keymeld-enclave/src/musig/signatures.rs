@@ -710,4 +710,53 @@ mod aggregation_tests {
         let signature = musig2::AdaptorSignature::from_bytes(&signatures[0].1).unwrap();
         musig2::adaptor::verify_single(aggregate, &signature, [42; 32], point).unwrap();
     }
+
+    #[test]
+    fn batch_signature_count_reflects_two_finalized_second_rounds() {
+        let session = SessionId::new_v7();
+        let user = UserId::new_v7();
+        let secret = SecretKey::from_byte_array([71; 32]).unwrap();
+        let mut processor =
+            MusigProcessor::new(&session, TaprootTweak::None, Some(1), vec![user.clone()]);
+        processor
+            .add_participant(user.clone(), secret.public_key(SECP256K1))
+            .unwrap();
+        processor.create_key_aggregation_context(&session).unwrap();
+        processor
+            .store_user_private_key(
+                &user,
+                KeyMaterial::new(secret.secret_bytes().to_vec()),
+                0,
+                true,
+                ParticipantSettings::default(),
+            )
+            .unwrap();
+        let id1 = Uuid::now_v7();
+        let id2 = Uuid::now_v7();
+        let items = [id1, id2]
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    BatchItemData {
+                        batch_item_id: id,
+                        message: vec![42; 32],
+                        adaptor_configs: vec![],
+                        adaptor_final_signatures: BTreeMap::new(),
+                        taproot_tweak: TaprootTweak::None,
+                        subset_id: None,
+                    },
+                )
+            })
+            .collect();
+        processor.set_batch_items(items).unwrap();
+        assert_eq!(processor.get_batch_signature_count(), 0);
+        let nonces = processor
+            .generate_batch_nonces(&user, 0, &KeyMaterial::new(secret.secret_bytes().to_vec()))
+            .unwrap();
+        processor.store_batch_nonces(&user, nonces).unwrap();
+        processor.check_nonce_completion().unwrap();
+        processor.finalize_batch_nonce_rounds(&user).unwrap();
+        assert_eq!(processor.get_batch_signature_count(), 2);
+    }
 }

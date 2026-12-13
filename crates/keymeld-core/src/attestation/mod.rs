@@ -483,4 +483,240 @@ mod tests {
             .to_string()
             .contains("certificate chain"));
     }
+
+    #[test]
+    fn rejects_invalid_document_envelope_cose_headers_fields_and_boundaries() {
+        let fixture = make_fixture();
+        let valid_bytes = fixture.signed(&fixture.document);
+
+        // Empty document, oversized document, exact max size, and bad nonce length.
+        let err = fixture
+            .policy
+            .verify_with_root(&[], &fixture.key, &[42; 32], NOW, &fixture.root)
+            .unwrap_err();
+        assert!(err.to_string().contains("Missing or invalid attestation"));
+
+        let err = fixture
+            .policy
+            .verify_with_root(
+                &vec![0u8; MAX_DOCUMENT_BYTES + 1],
+                &fixture.key,
+                &[42; 32],
+                NOW,
+                &fixture.root,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("Missing or invalid attestation"));
+
+        let err = fixture
+            .policy
+            .verify_with_root(
+                &vec![0u8; MAX_DOCUMENT_BYTES],
+                &fixture.key,
+                &[42; 32],
+                NOW,
+                &fixture.root,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid COSE_Sign1 document"));
+
+        let err = fixture
+            .policy
+            .verify_with_root(&valid_bytes, &fixture.key, &[42; 31], NOW, &fixture.root)
+            .unwrap_err();
+        assert!(err.to_string().contains("Missing or invalid attestation"));
+
+        // COSE header checks: wrong alg, protected crit, unprotected alg, unprotected crit.
+        let payload = serde_cbor::to_vec(&fixture.document).unwrap();
+        let build_cose = |protected: coset::Header, unprotected: coset::Header| {
+            CoseSign1Builder::new()
+                .protected(protected)
+                .unprotected(unprotected)
+                .payload(payload.clone())
+                .create_signature(&[], |message| {
+                    let signature: Signature = fixture.signer.sign(message);
+                    signature.to_vec()
+                })
+                .build()
+                .to_vec()
+                .unwrap()
+        };
+        let bad_cose_cases = [
+            build_cose(
+                HeaderBuilder::new()
+                    .algorithm(iana::Algorithm::ES256)
+                    .build(),
+                HeaderBuilder::new().build(),
+            ),
+            build_cose(
+                HeaderBuilder::new()
+                    .algorithm(iana::Algorithm::ES384)
+                    .add_critical(iana::HeaderParameter::Alg)
+                    .build(),
+                HeaderBuilder::new().build(),
+            ),
+            build_cose(
+                HeaderBuilder::new()
+                    .algorithm(iana::Algorithm::ES384)
+                    .build(),
+                HeaderBuilder::new()
+                    .algorithm(iana::Algorithm::ES384)
+                    .build(),
+            ),
+            build_cose(
+                HeaderBuilder::new()
+                    .algorithm(iana::Algorithm::ES384)
+                    .build(),
+                HeaderBuilder::new()
+                    .add_critical(iana::HeaderParameter::Alg)
+                    .build(),
+            ),
+        ];
+        for bytes in bad_cose_cases {
+            let err = fixture.verify(&bytes).unwrap_err();
+            assert!(
+                err.to_string().contains("protected ES384"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Nitro document field validation.
+        let mut bad_fields: Vec<NitroDocument> = Vec::new();
+        let mut d = fixture.document.clone();
+        d.module_id = String::new();
+        bad_fields.push(d);
+
+        let mut d = fixture.document.clone();
+        d.digest = "SHA256".into();
+        bad_fields.push(d);
+
+        let mut d = fixture.document.clone();
+        d.certificate = ByteBuf::from(Vec::new());
+        bad_fields.push(d);
+
+        let mut d = fixture.document.clone();
+        d.certificate = ByteBuf::from(vec![0u8; 1025]);
+        bad_fields.push(d);
+
+        let mut d = fixture.document.clone();
+        d.cabundle = Vec::new();
+        bad_fields.push(d);
+
+        let mut d = fixture.document.clone();
+        d.cabundle = vec![ByteBuf::from(fixture.root.clone()); 11];
+        bad_fields.push(d);
+
+        let mut d = fixture.document.clone();
+        d.cabundle.push(ByteBuf::from(Vec::new()));
+        bad_fields.push(d);
+
+        let mut d = fixture.document.clone();
+        d.cabundle.push(ByteBuf::from(vec![0u8; 1025]));
+        bad_fields.push(d);
+
+        let mut d = fixture.document.clone();
+        d.pcrs.clear();
+        bad_fields.push(d);
+
+        let mut d = fixture.document.clone();
+        d.pcrs.insert(32, ByteBuf::from(vec![4; 48]));
+        bad_fields.push(d);
+
+        let mut d = fixture.document.clone();
+        d.pcrs.insert(4, ByteBuf::from(vec![4; 47]));
+        bad_fields.push(d);
+
+        for doc in bad_fields {
+            let err = fixture.verify(&fixture.signed(&doc)).unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid Nitro document fields"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Exact field size boundaries must NOT trigger "Invalid Nitro document fields".
+        let mut d = fixture.document.clone();
+        d.certificate = ByteBuf::from(vec![0u8; 1024]);
+        let err = fixture.verify(&fixture.signed(&d)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Invalid attestation signing certificate"),
+            "unexpected error: {err}"
+        );
+
+        let mut d = fixture.document.clone();
+        d.cabundle = vec![ByteBuf::from(fixture.root.clone()); 10];
+        fixture.verify(&fixture.signed(&d)).unwrap();
+
+        let mut d = fixture.document.clone();
+        d.cabundle.push(ByteBuf::from(vec![0u8; 1024]));
+        if let Err(err) = fixture.verify(&fixture.signed(&d)) {
+            assert!(
+                !err.to_string().contains("Invalid Nitro document fields"),
+                "unexpected error: {err}"
+            );
+        }
+
+        let mut d = fixture.document.clone();
+        d.pcrs.insert(31, ByteBuf::from(vec![4; 48]));
+        fixture.verify(&fixture.signed(&d)).unwrap();
+
+        // Root validity boundaries (not_before = NOW - 86400, not_after = NOW + 86400).
+        let mut d_before = fixture.document.clone();
+        d_before.timestamp = (NOW - 86400) * 1000;
+        fixture
+            .policy
+            .verify_with_root(
+                &fixture.signed(&d_before),
+                &fixture.key,
+                &[42; 32],
+                NOW - 86400,
+                &fixture.root,
+            )
+            .unwrap();
+        let err = fixture
+            .policy
+            .verify_with_root(
+                &fixture.signed(&d_before),
+                &fixture.key,
+                &[42; 32],
+                NOW - 86401,
+                &fixture.root,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("outside its validity period"));
+
+        let mut d_after = fixture.document.clone();
+        d_after.timestamp = (NOW + 86400) * 1000;
+        fixture
+            .policy
+            .verify_with_root(
+                &fixture.signed(&d_after),
+                &fixture.key,
+                &[42; 32],
+                NOW + 86400,
+                &fixture.root,
+            )
+            .unwrap();
+        let err = fixture
+            .policy
+            .verify_with_root(
+                &fixture.signed(&d_after),
+                &fixture.key,
+                &[42; 32],
+                NOW + 86401,
+                &fixture.root,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("outside its validity period"));
+
+        // Exact attestation freshness boundaries (300_000 ms old and 30_000 ms in the future).
+        let mut d_old = fixture.document.clone();
+        d_old.timestamp = NOW * 1000 - 300_000;
+        fixture.verify(&fixture.signed(&d_old)).unwrap();
+
+        let mut d_future = fixture.document.clone();
+        d_future.timestamp = NOW * 1000 + 30_000;
+        fixture.verify(&fixture.signed(&d_future)).unwrap();
+    }
 }
