@@ -137,4 +137,68 @@ mod tests {
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("timed out"));
     }
+
+    #[tokio::test]
+    async fn test_poll_short_circuits_on_error() {
+        use crate::error::ApiError;
+
+        let config = PollingConfig {
+            max_attempts: 10,
+            initial_delay: std::time::Duration::from_millis(5),
+            max_delay: std::time::Duration::from_millis(20),
+            backoff_multiplier: 2.0,
+            jitter: 0.0,
+        };
+
+        let attempts = AtomicU32::new(0);
+        let result: Result<(), SdkError> = poll_until(&config, || {
+            let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n == 2 {
+                    Err(SdkError::Api(ApiError::HttpError {
+                        status: 500,
+                        message: "boom".into(),
+                    }))
+                } else {
+                    Ok(PollResult::Pending)
+                }
+            }
+        })
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(SdkError::Api(ApiError::HttpError { status: 500, .. }))
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_poll_caps_backoff_delay_at_max_delay() {
+        let config = PollingConfig {
+            max_attempts: 5,
+            initial_delay: std::time::Duration::from_millis(5),
+            max_delay: std::time::Duration::from_millis(10),
+            backoff_multiplier: 100.0,
+            jitter: 0.0,
+        };
+
+        let start = std::time::Instant::now();
+        let attempts = AtomicU32::new(0);
+        let result: Result<(), SdkError> = poll_until(&config, || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Ok(PollResult::Pending) }
+        })
+        .await;
+
+        let elapsed = start.elapsed();
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 5);
+        // Without max_delay cap, delays would be 5 + 500 + 50_000 + ... ms (>50s).
+        // With max_delay = 10ms, 4 sleeps take ~35ms (generous ceiling for CI scheduling).
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "backoff exceeded max_delay cap: {elapsed:?}"
+        );
+    }
 }

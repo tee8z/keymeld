@@ -2317,4 +2317,201 @@ mod tests {
             "All participants should be assigned to enclaves"
         );
     }
+
+    #[tokio::test]
+    async fn get_aggregate_public_key_fails_over_when_one_enclave_disconnects() {
+        use crate::enclave::channel::ChannelCredentials;
+        use keymeld_core::{
+            enclave_channel::{ChannelChallenge, ChannelRequest, ChannelResponse, SignedOutcome},
+            managed_socket::{create_server_handler, RequestRateTracker, ServerCommandHandler},
+            protocol::AggregatePublicKeyResponse,
+        };
+        use std::{
+            future::Future,
+            pin::Pin,
+            sync::atomic::{AtomicU32, Ordering},
+        };
+
+        struct MockAggregateEnclave {
+            enclave_id: EnclaveId,
+            secret: [u8; 32],
+            expected_agg_key: String,
+            execute_calls: Arc<AtomicU32>,
+        }
+
+        impl ServerCommandHandler<ChannelRequest, ChannelResponse> for MockAggregateEnclave {
+            fn handle_command(
+                &self,
+                request: ChannelRequest,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<ChannelResponse>> + Send + '_>>
+            {
+                Box::pin(async move {
+                    match request {
+                        ChannelRequest::Challenge { .. } => {
+                            let public = secp256k1::PublicKey::from_secret_key(
+                                &secp256k1::Secp256k1::new(),
+                                &secp256k1::SecretKey::from_byte_array(self.secret).unwrap(),
+                            );
+                            Ok(ChannelResponse::Challenge(Box::new(ChannelChallenge {
+                                enclave_id: self.enclave_id,
+                                boot_id: [7; 32],
+                                public_key: public.serialize().to_vec(),
+                                attestation: None,
+                            })))
+                        }
+                        ChannelRequest::Execute(signed) => {
+                            self.execute_calls.fetch_add(1, Ordering::SeqCst);
+                            let keygen_session_id = match &signed.command.command {
+                                EnclaveCommand::Musig(MusigCommand::Keygen(
+                                    KeygenCommand::GetAggregatePublicKey(cmd),
+                                )) => cmd.keygen_session_id.clone(),
+                                other => {
+                                    return Ok(ChannelResponse::Rejected(format!(
+                                        "unexpected command: {other}"
+                                    )));
+                                }
+                            };
+                            let outcome = Outcome::new(
+                                signed.command.clone(),
+                                EnclaveOutcome::Musig(MusigOutcome::Keygen(
+                                    KeygenOutcome::AggregatePublicKey(AggregatePublicKeyResponse {
+                                        keygen_session_id,
+                                        encrypted_roster: String::new(),
+                                        encrypted_aggregate_public_key: self
+                                            .expected_agg_key
+                                            .clone(),
+                                        participant_count: 2,
+                                        encrypted_subset_aggregates: BTreeMap::new(),
+                                    }),
+                                )),
+                            );
+                            let signed_outcome =
+                                SignedOutcome::sign(&signed, outcome, &self.secret)?;
+                            Ok(ChannelResponse::Executed(Box::new(signed_outcome)))
+                        }
+                    }
+                })
+            }
+        }
+
+        // Enclave 1: accepts TCP connections and immediately drops them (simulating peer drop).
+        let dropping_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dropping_port = dropping_listener.local_addr().unwrap().port();
+        let dropping_server = tokio::spawn(async move {
+            while let Ok((stream, _)) = dropping_listener.accept().await {
+                drop(stream);
+            }
+        });
+
+        // Enclave 2: healthy mock enclave serving GetAggregatePublicKey.
+        let healthy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_port = healthy_listener.local_addr().unwrap().port();
+        let healthy_calls = Arc::new(AtomicU32::new(0));
+        let handler = Arc::new(MockAggregateEnclave {
+            enclave_id: EnclaveId::new(2),
+            secret: [9; 32],
+            expected_agg_key: "deadbeef_agg_key".to_string(),
+            execute_calls: healthy_calls.clone(),
+        });
+        let timeout_cfg = TimeoutConfig {
+            vsock_timeout_secs: 2,
+            network_read_timeout_secs: 2,
+            network_write_timeout_secs: 2,
+            pool_acquire_timeout_secs: 2,
+            connection_retry_delay_ms: 25,
+            ..TimeoutConfig::default()
+        };
+        let server_timeout = timeout_cfg.clone();
+        let healthy_server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = healthy_listener.accept().await.unwrap();
+                let connection =
+                    create_server_handler(handler.clone(), Arc::new(AtomicU32::new(0)));
+                let cfg = server_timeout.clone();
+                tokio::spawn(async move {
+                    let _ = connection
+                        .handle(stream, Arc::new(RequestRateTracker::new()), cfg)
+                        .await;
+                });
+            }
+        });
+
+        let credentials =
+            Arc::new(ChannelCredentials::dangerous_trust_unattested_enclaves([5; 32]).unwrap());
+        let configs = vec![
+            EnclaveConfig {
+                id: 1,
+                cid: 10,
+                port: u32::from(dropping_port),
+                connector: SocketConnector::tcp("127.0.0.1", dropping_port),
+            },
+            EnclaveConfig {
+                id: 2,
+                cid: 11,
+                port: u32::from(healthy_port),
+                connector: SocketConnector::tcp("127.0.0.1", healthy_port),
+            },
+        ];
+        let manager = EnclaveManager::new_with_credentials(configs, timeout_cfg, credentials)
+            .expect("manager construction");
+
+        let session_id = SessionId::new_v7();
+        let u1 = UserId::new_v7();
+        let u2 = UserId::new_v7();
+        manager
+            .create_session_assignment_with_coordinator(
+                session_id.clone(),
+                &[u1.clone(), u2],
+                &u1,
+                EnclaveId::new(1),
+            )
+            .unwrap();
+
+        // Failover succeeds even when enclave 1 drops every connection.
+        let agg = manager.get_aggregate_public_key(&session_id).await.unwrap();
+        assert_eq!(agg, "deadbeef_agg_key");
+        assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
+
+        // When the healthy enclave also shuts down and drops connections, lookup returns Err.
+        healthy_server.abort();
+        drop(manager);
+
+        let all_down_credentials =
+            Arc::new(ChannelCredentials::dangerous_trust_unattested_enclaves([6; 32]).unwrap());
+        let all_down_manager = EnclaveManager::new_with_credentials(
+            vec![EnclaveConfig {
+                id: 1,
+                cid: 10,
+                port: u32::from(dropping_port),
+                connector: SocketConnector::tcp("127.0.0.1", dropping_port),
+            }],
+            TimeoutConfig {
+                vsock_timeout_secs: 2,
+                network_read_timeout_secs: 2,
+                network_write_timeout_secs: 2,
+                pool_acquire_timeout_secs: 2,
+                connection_retry_delay_ms: 25,
+                ..TimeoutConfig::default()
+            },
+            all_down_credentials,
+        )
+        .unwrap();
+        let down_session = SessionId::new_v7();
+        let u3 = UserId::new_v7();
+        let u4 = UserId::new_v7();
+        all_down_manager
+            .create_session_assignment_with_coordinator(
+                down_session.clone(),
+                &[u3.clone(), u4],
+                &u3,
+                EnclaveId::new(1),
+            )
+            .unwrap();
+        assert!(all_down_manager
+            .get_aggregate_public_key(&down_session)
+            .await
+            .is_err());
+
+        dropping_server.abort();
+    }
 }

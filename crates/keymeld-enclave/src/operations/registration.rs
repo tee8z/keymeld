@@ -249,4 +249,180 @@ pub(crate) mod tests {
         let swapped = SignedSessionManifest::sign(swapped, &[11; 32]).unwrap();
         assert!(validate_registration(&swapped, &f.participant, &f.enclave, Some(1)).is_err());
     }
+
+    fn escrow_registration_fixture() -> Fixture {
+        use keymeld_core::escrow::{
+            Action, ActionGrant, ApplicationContext, Condition, EscrowContext, EscrowPolicy,
+            EscrowRegistration, Permission, PreparationPolicy, PublicKeyBytes, Recipient,
+            Repetition, SecretCommitment, SignedEscrowPolicy, SCHEMA_VERSION,
+        };
+        let f = fixture();
+        let key = [14; 32];
+        let invite = [13; 32];
+        let ctx = f.participant.registration_authorization.context.clone();
+        let escrow_ctx = EscrowContext {
+            keygen_session_id: ctx.keygen_session_id.clone(),
+            user_id: ctx.user_id.clone(),
+            escrow_id: uuid::Uuid::now_v7(),
+            manifest_digest: ctx.manifest_hash.clone().try_into().unwrap(),
+            application: ApplicationContext::commit("reg-fault".into(), 1, b"scope").unwrap(),
+        };
+        let policy = SignedEscrowPolicy::sign(
+            EscrowPolicy {
+                schema_version: SCHEMA_VERSION,
+                context: escrow_ctx,
+                participant_public_key: PublicKeyBytes::new(&public_key(&key)).unwrap(),
+                verifier: None,
+                secrets: BTreeMap::from([(
+                    "secret-a".into(),
+                    SecretCommitment::from_secret(&[9; 32]).unwrap(),
+                )]),
+                grants: BTreeMap::from([(
+                    "release".into(),
+                    ActionGrant {
+                        preparation: PreparationPolicy::Single,
+                        repetition: Repetition::Once,
+                        unbound: false,
+                        condition: Condition::Unconditional,
+                        operation: Permission::Exact {
+                            action: Action::ReleaseSecret {
+                                name: "secret-a".into(),
+                                recipient: Recipient {
+                                    encryption_public_key: PublicKeyBytes::new(&public_key(
+                                        &[19; 32],
+                                    ))
+                                    .unwrap(),
+                                },
+                            },
+                        },
+                    },
+                )]),
+            },
+            &key,
+        )
+        .unwrap();
+        let escrow = EscrowRegistration {
+            policy,
+            secrets: BTreeMap::from([("secret-a".into(), vec![9; 32])]),
+        };
+        let envelope = RegistrationEnvelope::with_escrow(ctx.clone(), &key, escrow).unwrap();
+        let ciphertext = hex::encode(
+            SecureCrypto::ecies_encrypt(
+                &PublicKey::from_slice(&f.enclave.public_key).unwrap(),
+                &serde_json::to_vec(&envelope).unwrap(),
+            )
+            .unwrap(),
+        );
+        let registration_authorization =
+            RegistrationAuthorization::sign(&invite, ctx, &ciphertext).unwrap();
+        let mut participant = f.participant;
+        participant.enclave_encrypted_data = ciphertext;
+        participant.registration_authorization = registration_authorization;
+        Fixture {
+            manifest: f.manifest,
+            participant,
+            enclave: f.enclave,
+            session_secret: f.session_secret,
+        }
+    }
+
+    #[test]
+    fn escrow_registration_rejects_non_confidential_transport_and_disabled_capabilities() {
+        let mut f = escrow_registration_fixture();
+
+        // 1. Non-confidential transport is rejected when escrow is present.
+        f.enclave.confidential_dispatch = false;
+        let err = validate_registration(&f.manifest, &f.participant, &f.enclave, Some(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("confidential transport"), "{err}");
+
+        // 2. Disabled escrow_capabilities fails closed even over confidential transport.
+        f.enclave.confidential_dispatch = true;
+        f.enclave.escrow_capabilities =
+            keymeld_core::escrow_capabilities::EscrowCapabilities::for_service(false);
+        let err = validate_registration(&f.manifest, &f.participant, &f.enclave, Some(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Unsupported capability"), "{err}");
+
+        // 3. Enabled capabilities over confidential transport succeeds.
+        f.enclave.escrow_capabilities =
+            keymeld_core::escrow_capabilities::EscrowCapabilities::for_service(true);
+        assert!(validate_registration(&f.manifest, &f.participant, &f.enclave, Some(1)).is_ok());
+    }
+
+    #[test]
+    fn registration_rejects_corrupt_hex_corrupt_ecies_and_non_json_envelope() {
+        let f = fixture();
+        let invite = [13; 32];
+        let ctx = f.participant.registration_authorization.context.clone();
+
+        // 1. Corrupt hex in enclave_encrypted_data.
+        let mut bad_hex = f.participant.clone();
+        bad_hex.enclave_encrypted_data = "zz-not-hex!".to_string();
+        assert!(validate_registration(&f.manifest, &bad_hex, &f.enclave, Some(1)).is_err());
+
+        // 2. Valid hex, validly signed by invite, but corrupt ECIES ciphertext.
+        let mut bad_ecies = f.participant.clone();
+        bad_ecies.enclave_encrypted_data = hex::encode(vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
+        bad_ecies.registration_authorization = RegistrationAuthorization::sign(
+            &invite,
+            ctx.clone(),
+            &bad_ecies.enclave_encrypted_data,
+        )
+        .unwrap();
+        assert!(validate_registration(&f.manifest, &bad_ecies, &f.enclave, Some(1)).is_err());
+
+        // 3. Valid ECIES ciphertext decrypting to non-JSON bytes.
+        let mut non_json = f.participant.clone();
+        non_json.enclave_encrypted_data = hex::encode(
+            SecureCrypto::ecies_encrypt(
+                &PublicKey::from_slice(&f.enclave.public_key).unwrap(),
+                b"not valid json {{{",
+            )
+            .unwrap(),
+        );
+        non_json.registration_authorization =
+            RegistrationAuthorization::sign(&invite, ctx, &non_json.enclave_encrypted_data)
+                .unwrap();
+        assert!(validate_registration(&f.manifest, &non_json, &f.enclave, Some(1)).is_err());
+    }
+
+    #[test]
+    fn registration_rejects_inner_envelope_context_mismatch_with_outer_context() {
+        let f = fixture();
+        let invite = [13; 32];
+        let key = [14; 32];
+        let outer_ctx = f.participant.registration_authorization.context.clone();
+
+        // Construct a valid inner RegistrationEnvelope whose context differs from outer_ctx
+        // on enclave_id (so envelope.verify_for(manifest) succeeds, hitting the context equality check).
+        let mut inner_ctx = outer_ctx.clone();
+        inner_ctx.enclave_id = EnclaveId::new(outer_ctx.enclave_id.as_u32() + 10);
+        let envelope = RegistrationEnvelope::new(inner_ctx, &key).unwrap();
+        let ciphertext = hex::encode(
+            SecureCrypto::ecies_encrypt(
+                &PublicKey::from_slice(&f.enclave.public_key).unwrap(),
+                &serde_json::to_vec(&envelope).unwrap(),
+            )
+            .unwrap(),
+        );
+        let mut participant = f.participant.clone();
+        participant.enclave_encrypted_data = ciphertext;
+        participant.registration_authorization = RegistrationAuthorization::sign(
+            &invite,
+            outer_ctx,
+            &participant.enclave_encrypted_data,
+        )
+        .unwrap();
+
+        let err = validate_registration(&f.manifest, &participant, &f.enclave, Some(1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Encrypted registration differs from authorized context"),
+            "{err}"
+        );
+    }
 }

@@ -23,6 +23,23 @@ pub struct PinnedEnclave {
 }
 
 impl PinnedEnclave {
+    /// Construct a pinned enclave directly without attestation for tests or local simulation.
+    /// Never use with real keys.
+    #[doc(hidden)]
+    pub fn dangerous_unattested(
+        enclave_id: EnclaveId,
+        public_key: Vec<u8>,
+        key_epoch: u64,
+    ) -> Result<Self, SdkError> {
+        secp256k1::PublicKey::from_slice(&public_key)
+            .map_err(|_| SdkError::InvalidInput("Invalid enclave public key".into()))?;
+        Ok(Self {
+            enclave_id,
+            public_key,
+            key_epoch,
+        })
+    }
+
     pub fn enclave_id(&self) -> EnclaveId {
         self.enclave_id
     }

@@ -1663,4 +1663,45 @@ mod escrow_capability_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn handle_configure_rejects_enclave_id_mismatch_and_double_configure() {
+        let operator = EnclaveOperator::new(EnclaveId::new(1)).unwrap();
+        let initial_epoch = operator.confidential_key_epoch();
+
+        // 1. Mismatched enclave_id is rejected before touching epoch or KMS.
+        let wrong_id = ConfigureCommand {
+            enclave_id: EnclaveId::new(2),
+            key_epoch: Some(7),
+            kms_endpoint: None,
+            kms_key_id: None,
+            encrypted_dek: None,
+            encrypted_private_key: None,
+        };
+        let err = operator
+            .handle_configure(wrong_id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("identity mismatch"), "{err}");
+        assert_eq!(operator.confidential_key_epoch(), initial_epoch);
+
+        // 2. Once keys_initialized is set, a second configure is rejected.
+        operator.keys_initialized.store(true, Ordering::Release);
+        let double_cfg = ConfigureCommand {
+            enclave_id: EnclaveId::new(1),
+            key_epoch: Some(8),
+            kms_endpoint: None,
+            kms_key_id: None,
+            encrypted_dek: None,
+            encrypted_private_key: None,
+        };
+        let err = operator
+            .handle_configure(double_cfg)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already configured"), "{err}");
+        assert_eq!(operator.confidential_key_epoch(), initial_epoch);
+    }
 }
