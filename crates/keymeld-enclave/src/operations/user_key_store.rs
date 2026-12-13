@@ -418,4 +418,108 @@ mod tests {
             .is_err());
         assert_eq!(store.get_key(&user, &key).unwrap().public_key, original);
     }
+
+    fn enclave_context_for(enclave_id: u32, secret: [u8; 32]) -> EnclaveSharedContext {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_byte_array(secret).unwrap();
+        let pk = PublicKey::from_secret_key(&secp, &sk).serialize().to_vec();
+        EnclaveSharedContext::new(
+            keymeld_core::identifiers::EnclaveId::new(enclave_id),
+            pk,
+            secret.to_vec(),
+            None,
+            keymeld_core::managed_socket::config::TimeoutConfig::default(),
+        )
+    }
+
+    #[test]
+    fn export_and_restore_reject_corrupt_ciphertext_wrong_enclave_invalid_len_and_origin_mismatch()
+    {
+        let store = UserKeyStore::new();
+        let user_id = UserId::new_v7();
+        let key_id = KeyId::new_v7();
+        let origin_session = SessionId::new_v7();
+        let secret_key = SecretKey::from_byte_array([7; 32]).unwrap();
+        let origin_auth = SecureCrypto::derive_session_auth_keypair(
+            &secret_key.secret_bytes(),
+            &origin_session.to_string(),
+        )
+        .unwrap()
+        .1
+        .serialize()
+        .to_vec();
+
+        store
+            .store_key(
+                user_id.clone(),
+                key_id.clone(),
+                KeyMaterial::new(secret_key.secret_bytes().to_vec()),
+                origin_auth,
+                Some(origin_session.clone()),
+                42,
+            )
+            .unwrap();
+
+        let enclave_epoch1 = enclave_context_for(1, [11; 32]);
+        let enclave_epoch2 = enclave_context_for(1, [22; 32]);
+        let exported = store
+            .export_key_for_persistence(&user_id, &key_id, &enclave_epoch1)
+            .unwrap();
+
+        // 1. Corrupt ECIES ciphertext is rejected.
+        let mut corrupt = exported.clone();
+        let mid = corrupt.encrypted_private_key.len() / 2;
+        corrupt.encrypted_private_key[mid] ^= 0xff;
+        let restored_store = UserKeyStore::new();
+        assert!(restored_store
+            .restore_key(&corrupt, &enclave_epoch1)
+            .is_err());
+        assert!(!restored_store.has_key(&user_id, &key_id));
+
+        // 2. Wrong enclave key (post-restart epoch with new keypair) is rejected.
+        assert!(restored_store
+            .restore_key(&exported, &enclave_epoch2)
+            .is_err());
+        assert!(!restored_store.has_key(&user_id, &key_id));
+
+        // 3. Valid ECIES ciphertext whose decrypted private key has invalid length (<32 bytes) is rejected.
+        let short_ct = SecureCrypto::ecies_encrypt_from_hex(
+            &hex::encode(&enclave_epoch1.public_key),
+            &[5u8; 16],
+        )
+        .unwrap();
+        let mut bad_len = exported.clone();
+        bad_len.encrypted_private_key = short_ct;
+        let err = restored_store
+            .restore_key(&bad_len, &enclave_epoch1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Invalid private key length"), "{err}");
+
+        // 4. origin_keygen_session_id auth_context mismatch (None or different session) is rejected.
+        let mut wrong_origin_none = exported.clone();
+        wrong_origin_none.origin_keygen_session_id = None;
+        let err = restored_store
+            .restore_key(&wrong_origin_none, &enclave_epoch1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Key authentication credential does not match"),
+            "{err}"
+        );
+
+        let mut wrong_origin_other = exported.clone();
+        wrong_origin_other.origin_keygen_session_id = Some(SessionId::new_v7());
+        assert!(restored_store
+            .restore_key(&wrong_origin_other, &enclave_epoch1)
+            .is_err());
+
+        // 5. Authentic record with matching enclave key and origin session restores cleanly.
+        restored_store
+            .restore_key(&exported, &enclave_epoch1)
+            .unwrap();
+        let restored = restored_store.get_key(&user_id, &key_id).unwrap();
+        assert_eq!(restored.origin_keygen_session_id, Some(origin_session));
+        assert_eq!(restored.created_at, 42);
+    }
 }

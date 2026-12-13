@@ -2426,4 +2426,42 @@ mod tests {
         assert!(Coordinator::validate_config(&slow).is_ok());
         assert!(Coordinator::validate_config(&CoordinatorConfig::default()).is_ok());
     }
+
+    #[test]
+    fn circuit_breaker_trips_blocks_recovers_after_timeout_and_resets_on_success() {
+        let cb = CircuitBreaker::new(3, Duration::from_secs(10));
+
+        // 1. Starts closed; failures below threshold stay closed.
+        assert!(!cb.is_open());
+        cb.record_failure();
+        assert!(!cb.is_open());
+        cb.record_failure();
+        assert!(!cb.is_open());
+
+        // 2. record_success clears accumulated failures before tripping.
+        cb.record_success();
+        cb.record_failure();
+        cb.record_failure();
+        assert!(!cb.is_open());
+
+        // 3. Threshold failure trips the breaker and keeps blocking while within reset_timeout.
+        cb.record_failure();
+        assert!(cb.is_open());
+        assert!(cb.is_open());
+
+        // 4. After reset_timeout elapses, is_open() transitions back to closed (half-open recovery)
+        //    and resets failure_count so a single new failure does not immediately re-trip.
+        *cb.last_failure_time.lock().unwrap() =
+            Some(Instant::now().checked_sub(Duration::from_secs(11)).unwrap());
+        assert!(!cb.is_open());
+        cb.record_failure();
+        assert!(!cb.is_open());
+
+        // 5. Re-tripping and calling record_success resets the breaker immediately.
+        cb.record_failure();
+        cb.record_failure();
+        assert!(cb.is_open());
+        cb.record_success();
+        assert!(!cb.is_open());
+    }
 }

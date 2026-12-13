@@ -658,4 +658,76 @@ mod kms_tests {
             HashMap::from([("enclave_id".into(), "17".into())])
         );
     }
+
+    #[tokio::test]
+    async fn init_keys_rejects_half_supplied_encrypted_key_state() {
+        let (client, state, _server) = fixture().await;
+
+        for (enc_dek, enc_key) in [(Some(vec![1u8; 32]), None), (None, Some(vec![2u8; 48]))] {
+            let mut ctx = context();
+            let err = ctx
+                .init_keys_with_kms_protection(
+                    &client,
+                    "pinned-key",
+                    enc_dek,
+                    enc_key,
+                    protection(),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("must provide both encrypted_dek and encrypted_private_key"),
+                "{err}"
+            );
+            assert!(ctx.private_key.is_empty());
+            assert!(ctx.public_key.is_empty());
+            assert!(ctx.master_dek.is_none());
+        }
+        assert!(state.lock().unwrap().requests.is_empty());
+    }
+
+    #[test]
+    fn decrypt_private_key_with_dek_rejects_truncated_and_tampered_ciphertext() {
+        let ctx = context();
+        let dek = [0x42u8; 32];
+        let other_dek = [0x43u8; 32];
+        let secret = [0x11u8; 32];
+
+        // 1. Truncated inputs (< 12-byte nonce) fail cleanly.
+        for short in [vec![], vec![0u8; 1], vec![0u8; 11]] {
+            let err = ctx
+                .decrypt_private_key_with_dek(&dek, &short)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("too short"), "{err}");
+        }
+
+        // 2. Authentic round-trip succeeds.
+        let encrypted = ctx.encrypt_private_key_with_dek(&dek, &secret).unwrap();
+        assert_eq!(
+            ctx.decrypt_private_key_with_dek(&dek, &encrypted).unwrap(),
+            secret
+        );
+
+        // 3. Tampered GCM authentication tag (last byte) is rejected.
+        let mut tampered_tag = encrypted.clone();
+        let last = tampered_tag.len() - 1;
+        tampered_tag[last] ^= 0x01;
+        let err = ctx
+            .decrypt_private_key_with_dek(&dek, &tampered_tag)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Failed to decrypt private key"), "{err}");
+
+        // 4. Tampered nonce and wrong DEK are rejected.
+        let mut tampered_nonce = encrypted.clone();
+        tampered_nonce[0] ^= 0x80;
+        assert!(ctx
+            .decrypt_private_key_with_dek(&dek, &tampered_nonce)
+            .is_err());
+        assert!(ctx
+            .decrypt_private_key_with_dek(&other_dek, &encrypted)
+            .is_err());
+    }
 }

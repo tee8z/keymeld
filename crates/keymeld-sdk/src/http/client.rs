@@ -446,4 +446,265 @@ mod tests {
         second.assert_async().await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
+
+    #[tokio::test]
+    async fn timeout_maps_to_network_timeout_and_refused_port_maps_to_connection_failed() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        // 1. Slow peer that accepts and stalls longer than client timeout -> NetworkError::Timeout.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = slow_listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+        let fast_client = HttpClient::with_config(HttpConfig {
+            timeout: Duration::from_millis(80),
+            ..HttpConfig::default()
+        })
+        .unwrap();
+        let err = fast_client
+            .get::<serde_json::Value>(&format!("http://{slow_addr}/stall"), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::Network(NetworkError::Timeout(_))),
+            "expected NetworkError::Timeout, got {err:?}"
+        );
+        let _ = slow_thread.join();
+
+        // 2. Closed/refused port -> NetworkError::ConnectionFailed.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let err = fast_client
+            .get::<serde_json::Value>(&format!("http://{closed_addr}/refused"), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::Network(NetworkError::ConnectionFailed(_))),
+            "expected NetworkError::ConnectionFailed, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_error_decoding_handles_corrupt_json_html_502_structured_errors_and_429_fallback()
+    {
+        let mut server = mockito::Server::new_async().await;
+        let client = HttpClient::default();
+
+        // 1. Corrupt/truncated JSON on 200 -> ApiError::InvalidResponse.
+        let corrupt = server
+            .mock("GET", "/corrupt")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"status":"ok""#)
+            .create_async()
+            .await;
+        let err = client
+            .get::<serde_json::Value>(&format!("{}/corrupt", server.url()), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::Api(ApiError::InvalidResponse(_))),
+            "expected InvalidResponse, got {err:?}"
+        );
+        corrupt.assert_async().await;
+
+        // 2. Non-JSON 502 HTML -> ApiError::HttpError { status: 502, .. }.
+        let bad_gw = server
+            .mock("GET", "/bad-gateway")
+            .with_status(502)
+            .with_header("content-type", "text/html")
+            .with_body("<html><body>502 Bad Gateway</body></html>")
+            .create_async()
+            .await;
+        let err = client
+            .get::<serde_json::Value>(&format!("{}/bad-gateway", server.url()), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SdkError::Api(ApiError::HttpError { status: 502, ref message })
+                    if message.contains("502 Bad Gateway")
+            ),
+            "expected HttpError 502, got {err:?}"
+        );
+        bad_gw.assert_async().await;
+
+        // 3. Structured ErrorResponse -> ApiError::ServerError { error_code, message }.
+        let structured = server
+            .mock("GET", "/structured")
+            .with_status(400)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::to_string(&ErrorResponse {
+                    error_code: "INVALID_SESSION".into(),
+                    message: "session expired".into(),
+                    details: None,
+                    retryable: false,
+                })
+                .unwrap(),
+            )
+            .create_async()
+            .await;
+        let err = client
+            .get::<serde_json::Value>(&format!("{}/structured", server.url()), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SdkError::Api(ApiError::ServerError { ref error_code, ref message })
+                    if error_code == "INVALID_SESSION" && message == "session expired"
+            ),
+            "expected ServerError, got {err:?}"
+        );
+        structured.assert_async().await;
+
+        // 4. 429 with missing Retry-After defaults to 60s.
+        let missing_retry = server
+            .mock("GET", "/rate-missing")
+            .with_status(429)
+            .create_async()
+            .await;
+        let err = client
+            .get::<serde_json::Value>(&format!("{}/rate-missing", server.url()), &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SdkError::Api(ApiError::RateLimited {
+                retry_after_secs: 60
+            })
+        ));
+        missing_retry.assert_async().await;
+
+        // 5. 429 with garbage Retry-After defaults to 60s.
+        let garbage_retry = server
+            .mock("POST", "/rate-garbage")
+            .with_status(429)
+            .with_header("retry-after", "not-a-number")
+            .create_async()
+            .await;
+        let err = client
+            .post_no_response(&format!("{}/rate-garbage", server.url()), &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SdkError::Api(ApiError::RateLimited {
+                retry_after_secs: 60
+            })
+        ));
+        garbage_retry.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn post_bounded_enforces_content_length_chunked_streaming_and_opaque_errors() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let mut server = mockito::Server::new_async().await;
+        let client = HttpClient::default();
+
+        // 1. Request body > max_bytes rejected client-side before sending.
+        let huge_req = serde_json::json!({"payload": "x".repeat(256)});
+        let err = client
+            .post_bounded::<_, serde_json::Value>(
+                &format!("{}/never-sent", server.url()),
+                &huge_req,
+                64,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::InvalidInput(ref msg) if msg.contains("exceeds transport limit")),
+            "expected request limit error, got {err:?}"
+        );
+
+        // 2. Response with Content-Length > max_bytes rejected.
+        let oversized = server
+            .mock("POST", "/oversized")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(r#"{{"data":"{}"}}"#, "a".repeat(200)))
+            .create_async()
+            .await;
+        let err = client
+            .post_bounded::<_, serde_json::Value>(
+                &format!("{}/oversized", server.url()),
+                &serde_json::json!({}),
+                64,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::InvalidInput(ref msg) if msg.contains("exceeds transport limit")),
+            "expected Content-Length limit error, got {err:?}"
+        );
+        oversized.assert_async().await;
+
+        // 3. Non-2xx returns opaque Internal error without leaking response body.
+        let rejected = server
+            .mock("POST", "/rejected")
+            .with_status(500)
+            .with_body("secret-internal-stack-trace")
+            .create_async()
+            .await;
+        let err = client
+            .post_bounded::<_, serde_json::Value>(
+                &format!("{}/rejected", server.url()),
+                &serde_json::json!({}),
+                256,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::Internal(ref msg) if msg.contains("Confidential relay rejected request") && !msg.contains("secret-internal-stack-trace")),
+            "expected opaque relay rejection, got {err:?}"
+        );
+        rejected.assert_async().await;
+
+        // 4. Chunked streaming response without Content-Length exceeding max_bytes is rejected.
+        let chunked_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let chunked_addr = chunked_listener.local_addr().unwrap();
+        let chunked_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = chunked_listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let chunk1 = r#"{"a":""#.to_string() + &"b".repeat(40);
+                let chunk2 = "c".repeat(40) + r#""}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    chunk1.len(),
+                    chunk1,
+                    chunk2.len(),
+                    chunk2,
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let err = client
+            .post_bounded::<_, serde_json::Value>(
+                &format!("http://{chunked_addr}/chunked"),
+                &serde_json::json!({}),
+                64,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::InvalidInput(ref msg) if msg.contains("exceeds transport limit")),
+            "expected chunked streaming limit error, got {err:?}"
+        );
+        let _ = chunked_thread.join();
+    }
 }

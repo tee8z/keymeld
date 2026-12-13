@@ -569,10 +569,10 @@ impl EnclaveOperator {
                 let Ok(state) = self.confidential.state.lock() else {
                     return expired;
                 };
-                if !state
+                if state
                     .owners
                     .get(&keygen)
-                    .is_some_and(|owner| owner.idle_for(now) >= expiry.idle_keygen)
+                    .is_none_or(|owner| owner.idle_for(now) < expiry.idle_keygen)
                 {
                     continue;
                 }

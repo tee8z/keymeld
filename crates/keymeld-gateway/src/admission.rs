@@ -252,4 +252,118 @@ mod tests {
         assert!(limiter.admit(second, now + Duration::from_secs(1)).is_ok());
         assert_eq!(limiter.buckets.lock().unwrap().clients.len(), 1);
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+        use std::net::Ipv4Addr;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn single_ip_burst_never_exceeds_min_of_per_ip_and_global_burst(
+                per_ip_burst in 1u32..=20u32,
+                global_burst in 1u32..=25u32,
+                per_ip_rate in 1u32..=20u32,
+                global_rate in 1u32..=25u32,
+                idle_secs in 0u64..=60u64,
+            ) {
+                let limiter = AdmissionLimiter::new(&RateLimitConfig {
+                    per_ip_burst,
+                    per_ip_requests_per_second: per_ip_rate,
+                    global_burst,
+                    global_requests_per_second: global_rate,
+                    max_tracked_ips: 64,
+                    trusted_proxy_ips: vec![],
+                    client_ip_header: None,
+                })
+                .unwrap();
+
+                let t0 = Instant::now();
+                let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+                let expected = per_ip_burst.min(global_burst);
+
+                for _ in 0..expected {
+                    prop_assert!(limiter.admit(ip, t0).is_ok());
+                }
+                let rejected = limiter.admit(ip, t0);
+                prop_assert!(rejected.is_err());
+                prop_assert!(!rejected.unwrap_err().is_zero());
+
+                // After advancing clock by a huge idle gap, refill is capped at burst (never exceeds it).
+                let t_later = t0 + Duration::from_secs(idle_secs.saturating_add(120));
+                for _ in 0..expected {
+                    prop_assert!(limiter.admit(ip, t_later).is_ok());
+                }
+                prop_assert!(limiter.admit(ip, t_later).is_err());
+            }
+
+            #[test]
+            fn rotating_peers_respect_global_burst_and_max_tracked_ips(
+                per_ip_burst in 1u32..=10u32,
+                global_burst in 1u32..=20u32,
+                max_tracked_ips in 1usize..=10usize,
+                attempts in 1usize..=40usize,
+            ) {
+                let limiter = AdmissionLimiter::new(&RateLimitConfig {
+                    per_ip_burst,
+                    per_ip_requests_per_second: 1,
+                    global_burst,
+                    global_requests_per_second: 1,
+                    max_tracked_ips,
+                    trusted_proxy_ips: vec![],
+                    client_ip_header: None,
+                })
+                .unwrap();
+
+                let now = Instant::now();
+                let mut admitted = 0u32;
+                for i in 0..attempts {
+                    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, (i % 250) as u8));
+                    if limiter.admit(ip, now).is_ok() {
+                        admitted += 1;
+                    }
+                    let tracked = limiter.buckets.lock().unwrap().clients.len();
+                    prop_assert!(tracked <= max_tracked_ips);
+                }
+                prop_assert!(admitted <= global_burst);
+            }
+
+            #[test]
+            fn refill_admits_after_full_token_recovery_and_never_moves_clock_backwards(
+                rate in 1u32..=10u32,
+                burst in 1u32..=8u32,
+            ) {
+                let limiter = AdmissionLimiter::new(&RateLimitConfig {
+                    per_ip_burst: burst,
+                    per_ip_requests_per_second: rate,
+                    global_burst: burst,
+                    global_requests_per_second: rate,
+                    max_tracked_ips: 16,
+                    trusted_proxy_ips: vec![],
+                    client_ip_header: None,
+                })
+                .unwrap();
+
+                let t0 = Instant::now();
+                let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+                for _ in 0..burst {
+                    prop_assert!(limiter.admit(ip, t0).is_ok());
+                }
+                prop_assert!(limiter.admit(ip, t0).is_err());
+
+                // Advancing by 1 second replenishes `rate` tokens, clamped to `burst`.
+                let t1 = t0 + Duration::from_secs(1);
+                let expected_refill = rate.min(burst);
+                for _ in 0..expected_refill {
+                    prop_assert!(limiter.admit(ip, t1).is_ok());
+                }
+                prop_assert!(limiter.admit(ip, t1).is_err());
+
+                // Out-of-order earlier timestamp t0 must not grant tokens or panic.
+                prop_assert!(limiter.admit(ip, t0).is_err());
+            }
+        }
+    }
 }

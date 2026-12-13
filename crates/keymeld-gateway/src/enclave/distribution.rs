@@ -505,4 +505,124 @@ mod tests {
             assignment.get_user_enclave(&participants[1])
         );
     }
+
+    #[test]
+    fn publish_assignment_rejects_authority_conflict_and_allows_idempotent_retry() {
+        let enclaves = vec![EnclaveId::from(0), EnclaveId::from(1)];
+        let manager = EnclaveAssignmentManager::new(enclaves.clone());
+        let u0 = UserId::new_v7();
+        let u1 = UserId::new_v7();
+        let session_id = SessionId::new_v7();
+
+        let original = manager
+            .assign_enclaves_for_session_with_coordinator(
+                session_id.clone(),
+                &[u0.clone(), u1.clone()],
+                &u0,
+                enclaves[0],
+            )
+            .unwrap();
+
+        // Exact retry is harmless and does not double-count load.
+        let loads_before = manager.get_load_distribution();
+        let repeated = manager.publish_assignment(original.clone()).unwrap();
+        assert_eq!(repeated.coordinator_enclave, original.coordinator_enclave);
+        assert_eq!(manager.get_load_distribution(), loads_before);
+
+        // Changing coordinator_enclave for an existing session fails with authority conflict.
+        let mut swapped_coord = original.clone();
+        swapped_coord.coordinator_enclave = enclaves[1];
+        let err = manager
+            .publish_assignment(swapped_coord)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("persisted authority"), "{err}");
+
+        // Changing participant mapping for an existing session also fails.
+        let mut swapped_users = original.clone();
+        swapped_users
+            .user_enclave_assignments
+            .insert(u1, enclaves[0]);
+        let err = manager
+            .publish_assignment(swapped_users)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("persisted authority"), "{err}");
+    }
+
+    #[test]
+    fn remove_session_releases_non_coordinator_load_and_is_idempotent_on_missing_session() {
+        let enclaves = vec![EnclaveId::from(0), EnclaveId::from(1)];
+        let manager = EnclaveAssignmentManager::new(enclaves.clone());
+        let u0 = UserId::new_v7();
+        let u1 = UserId::new_v7();
+        let session_id = SessionId::new_v7();
+
+        assert!(manager.remove_session(&session_id).is_none());
+
+        let assignment = manager
+            .assign_enclaves_for_session_with_coordinator(
+                session_id.clone(),
+                &[u0.clone(), u1],
+                &u0,
+                enclaves[0],
+            )
+            .unwrap();
+        let loads = manager.get_load_distribution();
+        assert_eq!(loads[&enclaves[0]], 1);
+        assert_eq!(loads[&enclaves[1]], 1);
+
+        let removed = manager.remove_session(&session_id).unwrap();
+        assert_eq!(removed.session_id, assignment.session_id);
+        assert!(manager.get_session_assignment(&session_id).is_none());
+        let after_remove = manager.get_load_distribution();
+        assert_eq!(after_remove[&enclaves[1]], 0);
+
+        // Second remove is a no-op and does not mutate enclave loads further.
+        assert!(manager.remove_session(&session_id).is_none());
+        assert_eq!(manager.get_load_distribution(), after_remove);
+    }
+
+    #[test]
+    fn planner_rejects_fewer_than_two_participants_and_single_enclave_security_violation() {
+        let enclaves = vec![EnclaveId::from(0), EnclaveId::from(1)];
+        let manager = EnclaveAssignmentManager::new(enclaves.clone());
+        let u0 = UserId::new_v7();
+
+        // Empty and single-participant sessions are rejected.
+        assert!(manager
+            .plan_enclaves_for_session_with_coordinator(SessionId::new_v7(), &[], &u0, enclaves[0],)
+            .is_err());
+        assert!(manager
+            .plan_enclaves_for_session_with_coordinator(
+                SessionId::new_v7(),
+                std::slice::from_ref(&u0),
+                &u0,
+                enclaves[0],
+            )
+            .is_err());
+
+        // Duplicate coordinator user in a multi-enclave deployment collapses all participants
+        // onto one enclave and must trigger the <2 enclaves security violation.
+        let err = manager
+            .plan_enclaves_for_session_with_coordinator(
+                SessionId::new_v7(),
+                &[u0.clone(), u0.clone()],
+                &u0,
+                enclaves[0],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Security violation"), "{err}");
+
+        // Empty enclave pool is rejected.
+        let empty_manager = EnclaveAssignmentManager::new(vec![]);
+        assert!(empty_manager
+            .plan_enclaves_for_session_with_distributed_coordinator(
+                SessionId::new_v7(),
+                &[u0.clone(), UserId::new_v7()],
+                &u0,
+            )
+            .is_err());
+    }
 }

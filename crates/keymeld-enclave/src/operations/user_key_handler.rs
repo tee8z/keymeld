@@ -817,4 +817,128 @@ mod tests {
             err
         );
     }
+
+    fn handler_enclave_ctx(secret: [u8; 32]) -> EnclaveSharedContext {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_byte_array(secret).unwrap();
+        let pk = PublicKey::from_secret_key(&secp, &sk).serialize().to_vec();
+        EnclaveSharedContext::new(
+            keymeld_core::identifiers::EnclaveId::new(1),
+            pk,
+            secret.to_vec(),
+            None,
+            keymeld_core::managed_socket::config::TimeoutConfig::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn restore_and_import_commands_reject_corrupt_ecies_wrong_key_bad_len_and_origin_mismatch(
+    ) {
+        let store = UserKeyStore::new();
+        let enclave_a = handler_enclave_ctx([31; 32]);
+        let enclave_b = handler_enclave_ctx([32; 32]);
+        let user_id = UserId::new_v7();
+        let key_id = KeyId::new_v7();
+        let origin_session = SessionId::new_v7();
+        let user_sk = SecretKey::from_byte_array([33; 32]).unwrap();
+        let origin_auth = SecureCrypto::derive_session_auth_keypair(
+            &user_sk.secret_bytes(),
+            &origin_session.to_string(),
+        )
+        .unwrap()
+        .1
+        .serialize()
+        .to_vec();
+        let single_auth = SecureCrypto::derive_session_auth_keypair(
+            &user_sk.secret_bytes(),
+            "single_signer_auth",
+        )
+        .unwrap()
+        .1
+        .serialize()
+        .to_vec();
+
+        let valid_ct_hex = hex::encode(
+            SecureCrypto::ecies_encrypt_from_hex(
+                &hex::encode(&enclave_a.public_key),
+                &user_sk.secret_bytes(),
+            )
+            .unwrap(),
+        );
+
+        // 1. Corrupt hex in RestoreUserKeyCommand.
+        let bad_hex = UserKeyCommand::RestoreKey(RestoreUserKeyCommand {
+            user_id: user_id.clone(),
+            key_id: key_id.clone(),
+            encrypted_private_key: "not-valid-hex!".into(),
+            auth_pubkey: origin_auth.clone(),
+            origin_keygen_session_id: Some(origin_session.clone()),
+            created_at: 100,
+        });
+        assert!(handle_user_key_command(bad_hex, &store, &enclave_a, None)
+            .await
+            .is_err());
+
+        // 2. Wrong enclave key (post-restart epoch) in RestoreUserKeyCommand.
+        let wrong_enclave = UserKeyCommand::RestoreKey(RestoreUserKeyCommand {
+            user_id: user_id.clone(),
+            key_id: key_id.clone(),
+            encrypted_private_key: valid_ct_hex.clone(),
+            auth_pubkey: origin_auth.clone(),
+            origin_keygen_session_id: Some(origin_session.clone()),
+            created_at: 100,
+        });
+        assert!(
+            handle_user_key_command(wrong_enclave, &store, &enclave_b, None)
+                .await
+                .is_err()
+        );
+
+        // 3. origin_keygen_session_id auth_context mismatch in RestoreUserKeyCommand.
+        let mismatched_origin = UserKeyCommand::RestoreKey(RestoreUserKeyCommand {
+            user_id: user_id.clone(),
+            key_id: key_id.clone(),
+            encrypted_private_key: valid_ct_hex.clone(),
+            auth_pubkey: origin_auth.clone(),
+            origin_keygen_session_id: Some(SessionId::new_v7()),
+            created_at: 100,
+        });
+        assert!(
+            handle_user_key_command(mismatched_origin, &store, &enclave_a, None)
+                .await
+                .is_err()
+        );
+
+        // 4. ImportUserKeyCommand with invalid decrypted private key length (<32 bytes).
+        let short_ct_hex = hex::encode(
+            SecureCrypto::ecies_encrypt_from_hex(&hex::encode(&enclave_a.public_key), &[9u8; 16])
+                .unwrap(),
+        );
+        let bad_import = UserKeyCommand::ImportKey(ImportUserKeyCommand {
+            user_id: user_id.clone(),
+            key_id: KeyId::new_v7(),
+            encrypted_private_key: short_ct_hex,
+            auth_pubkey: single_auth,
+        });
+        let err = handle_user_key_command(bad_import, &store, &enclave_a, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Invalid private key length"), "{err}");
+
+        // 5. Valid RestoreUserKeyCommand succeeds and populates the store.
+        let valid_restore = UserKeyCommand::RestoreKey(RestoreUserKeyCommand {
+            user_id: user_id.clone(),
+            key_id: key_id.clone(),
+            encrypted_private_key: valid_ct_hex,
+            auth_pubkey: origin_auth,
+            origin_keygen_session_id: Some(origin_session),
+            created_at: 100,
+        });
+        let outcome = handle_user_key_command(valid_restore, &store, &enclave_a, None)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, UserKeyOutcome::KeyRestored(_)));
+        assert!(store.has_key(&user_id, &key_id));
+    }
 }

@@ -2159,9 +2159,11 @@ dependencies = [
 name = "keymeld-fuzz"
 version = "0.0.0"
 dependencies = [
+ "axum-extra",
  "bincode",
  "keymeld-core",
  "keymeld-gateway",
+ "keymeld-sdk",
  "libfuzzer-sys",
  "serde_json",
  "serde_yaml",

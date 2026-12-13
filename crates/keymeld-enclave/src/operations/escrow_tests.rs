@@ -1525,3 +1525,328 @@ fn shared_escrow_states_seal_and_digest_exactly_as_by_value_states() {
         .unwrap()
     );
 }
+
+#[test]
+fn unseal_rejects_corrupt_deflate_truncated_header_wrong_enclave_and_wrong_schema() {
+    let f = fixture(false);
+    let (prepared, _) = prepare(&f, "sign");
+    let state = SealedState::Prepared {
+        prepared: Arc::new(unseal_prepared(&f.context, &prepared.sealed_state)),
+    };
+    let key = sealing_key(&f.context).unwrap();
+
+    // 1. Corrupt deflate stream encrypted with the valid sealing key under v2 label.
+    let bad_deflate = key
+        .encrypt(&[0xff, 0x00, 0xfe, 0x01, 0xaa, 0xbb], SEALED_STATE)
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    assert!(unseal(&f.context, &Payload::new(bad_deflate).unwrap()).is_err());
+
+    // 2. Truncated / empty header bytes fail EncryptedData decoding.
+    for truncated in [vec![], vec![0u8; 4], vec![0u8; 11]] {
+        assert!(unseal(&f.context, &Payload::new(truncated).unwrap()).is_err());
+    }
+
+    // Helper to seal an arbitrary SealedEnvelope under this enclave's real sealing key.
+    let seal_envelope = |envelope: &SealedEnvelope| -> Payload {
+        let json = serde_json::to_vec(envelope).unwrap();
+        let compressed = miniz_oxide::deflate::compress_to_vec(&json, SEALED_STATE_DEFLATE_LEVEL);
+        let bytes = key
+            .encrypt(&compressed, SEALED_STATE)
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        Payload::new(bytes).unwrap()
+    };
+
+    // 3. Wrong enclave_id inside an authentically encrypted envelope.
+    let wrong_enclave = seal_envelope(&SealedEnvelope {
+        schema_version: escrow::SCHEMA_VERSION,
+        enclave_id: keymeld_core::EnclaveId::new(f.context.enclave_id.as_u32() + 1),
+        state: state.clone(),
+    });
+    let err = unseal(&f.context, &wrong_enclave).unwrap_err().to_string();
+    assert!(err.contains("issuer or version"), "{err}");
+
+    // 4. Wrong schema_version inside an authentically encrypted envelope.
+    let wrong_schema = seal_envelope(&SealedEnvelope {
+        schema_version: escrow::SCHEMA_VERSION + 1,
+        enclave_id: f.context.enclave_id,
+        state,
+    });
+    let err = unseal(&f.context, &wrong_schema).unwrap_err().to_string();
+    assert!(err.contains("issuer or version"), "{err}");
+}
+
+#[test]
+fn prepare_rejects_excess_or_corrupt_prior_receipts_and_renewal_limit() {
+    let f = fixture_with_preparation(true, false, false, true);
+    let binding_receipt = bind(&f).sealed_state;
+    let action = f.registration.policy.policy.grants["secret"]
+        .operation
+        .exact()
+        .unwrap()
+        .clone();
+
+    // 1. Corrupt prior_preparation_receipt is rejected.
+    let attempt = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: None,
+    };
+    let corrupt_cmd = command(
+        &f,
+        Operation::Prepare,
+        Some(("secret", &attempt)),
+        &PrepareEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            binding_receipt: binding_receipt.clone(),
+            action_id: "secret".into(),
+            attempt: attempt.clone(),
+            action: Some(action.clone()),
+            action_parameters: Payload::default(),
+            prior_preparation_receipts: vec![Payload::new(b"corrupt-receipt".to_vec()).unwrap()],
+        },
+    );
+    assert!(handle(&f.completed, &f.context, &corrupt_cmd, 1).is_err());
+
+    // 2. Too many prior_preparation_receipts (> MAX_ACTIONS) rejected by validation.
+    let too_many_cmd = command(
+        &f,
+        Operation::Prepare,
+        Some(("secret", &attempt)),
+        &PrepareEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            binding_receipt: binding_receipt.clone(),
+            action_id: "secret".into(),
+            attempt: attempt.clone(),
+            action: Some(action.clone()),
+            action_parameters: Payload::default(),
+            prior_preparation_receipts: vec![
+                Payload::new(vec![1; 8]).unwrap();
+                escrow::MAX_ACTIONS + 1
+            ],
+        },
+    );
+    let err = handle(&f.completed, &f.context, &too_many_cmd, 1)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Too many prior preparations"), "{err}");
+
+    // 3. Renewable preparations exhaust at MAX_PREPARATIONS_PER_ACTION (16).
+    let mut prior: Option<Payload> = None;
+    for _ in 0..escrow::MAX_PREPARATIONS_PER_ACTION {
+        let next_attempt = ActionAttempt {
+            attempt_id: Uuid::now_v7(),
+            signing_session_id: None,
+        };
+        let cmd = command(
+            &f,
+            Operation::Prepare,
+            Some(("secret", &next_attempt)),
+            &PrepareEscrowRequest {
+                schema_version: escrow::SCHEMA_VERSION,
+                binding_receipt: binding_receipt.clone(),
+                action_id: "secret".into(),
+                attempt: next_attempt.clone(),
+                action: Some(action.clone()),
+                action_parameters: Payload::default(),
+                prior_preparation_receipts: prior.into_iter().collect(),
+            },
+        );
+        let reply = handle(&f.completed, &f.context, &cmd, 1).unwrap();
+        prior = Some(reply.sealed_state);
+    }
+
+    let overflow_attempt = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: None,
+    };
+    let overflow_cmd = command(
+        &f,
+        Operation::Prepare,
+        Some(("secret", &overflow_attempt)),
+        &PrepareEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            binding_receipt,
+            action_id: "secret".into(),
+            attempt: overflow_attempt.clone(),
+            action: Some(action),
+            action_parameters: Payload::default(),
+            prior_preparation_receipts: prior.into_iter().collect(),
+        },
+    );
+    assert!(matches!(
+        handle(&f.completed, &f.context, &overflow_cmd, 1),
+        Err(EnclaveError::EscrowPreparationExhausted { .. })
+    ));
+}
+
+#[tokio::test]
+async fn concurrent_reservation_rejects_conflicts_and_wakes_identical_waiter_on_error() {
+    let f = fixture(false);
+    let bind_req = BindEscrowRequest {
+        participant_policies: BTreeMap::new(),
+        binding_data: Payload::default(),
+        schema_version: escrow::SCHEMA_VERSION,
+        policy: f.registration.policy.clone(),
+        application_context: Payload::new(b"approved document".to_vec()).unwrap(),
+    };
+    let primary_cmd = command(&f, Operation::Bind, None, &bind_req);
+    let primary_digest = primary_cmd.digest().unwrap();
+
+    // Conflicting command for the same reservation key ("@bind") with different request_id/inputs.
+    let conflicting_cmd = command(&f, Operation::Bind, None, &bind_req);
+    assert_ne!(
+        conflicting_cmd.digest().unwrap(),
+        primary_digest,
+        "fresh command must have distinct digest"
+    );
+
+    // Command reusing primary_cmd's request_id with modified payload (different digest).
+    let mut reused_id_cmd = command(&f, Operation::Bind, None, &bind_req);
+    reused_id_cmd.context.request_id = primary_cmd.context.request_id;
+    let reused_id_cmd = EscrowCommand::sign(
+        reused_id_cmd.context,
+        reused_id_cmd.encrypted_request,
+        &[12; 32],
+    )
+    .unwrap();
+    assert_ne!(reused_id_cmd.digest().unwrap(), primary_digest);
+
+    let escrow_state = f
+        .completed
+        .musig_processor()
+        .get_session_metadata_public()
+        .escrow_state
+        .clone();
+    let reservation_key = (f.user.clone(), "@bind".to_string());
+    let request_key = (f.user.clone(), primary_cmd.context.request_id);
+
+    // Install an active in-flight reservation matching primary_cmd.
+    let reservation = {
+        let mut state = escrow_state.inner.lock().unwrap();
+        state
+            .inflight_request_ids
+            .insert(request_key.clone(), primary_digest);
+        state.inflight.insert(
+            reservation_key.clone(),
+            (primary_digest, Arc::new(tokio::sync::Notify::new())),
+        );
+        Reservation {
+            state: escrow_state.clone(),
+            key: reservation_key,
+            request_key,
+            cache: None,
+        }
+    };
+
+    // Conflicting in-flight inputs fail immediately.
+    let conflict_err = super::handle(&f.completed, &f.context, &conflicting_cmd, 1)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(conflict_err.contains("different inputs"), "{conflict_err}");
+
+    // Reused in-flight request_id with different inputs fails immediately.
+    let reuse_err = super::handle(&f.completed, &f.context, &reused_id_cmd, 1)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        reuse_err.contains("reused with different inputs"),
+        "{reuse_err}"
+    );
+
+    // Identical retry waits on the reservation's Notify and succeeds once the holder drops on error.
+    let snapshot = EscrowSessionSnapshot::new(&f.completed);
+    let waiter_ctx = f.context.clone();
+    let waiter_cmd = primary_cmd.clone();
+    let waiter =
+        tokio::spawn(async move { handle_snapshot(&snapshot, &waiter_ctx, &waiter_cmd, 1).await });
+
+    // Yield briefly so the waiter registers on Notify before releasing the reservation.
+    tokio::task::yield_now().await;
+    drop(reservation);
+
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter must wake up when reservation drops")
+        .unwrap()
+        .expect("woken waiter should complete after prior attempt dropped");
+    assert!(!reply.sealed_state.as_bytes().is_empty());
+}
+
+#[tokio::test]
+async fn handle_snapshot_rejects_bound_operations_before_keygen_completes() {
+    let f = fixture(false);
+    let pre_keygen = EscrowSessionSnapshot::from_parts(
+        &f.completed.session_id,
+        f.completed.session_secret(),
+        f.completed.musig_processor(),
+        false,
+    );
+
+    // Bind is rejected before keygen completes.
+    let bind_cmd = command(
+        &f,
+        Operation::Bind,
+        None,
+        &BindEscrowRequest {
+            participant_policies: BTreeMap::new(),
+            binding_data: Payload::default(),
+            schema_version: escrow::SCHEMA_VERSION,
+            policy: f.registration.policy.clone(),
+            application_context: Payload::new(b"approved document".to_vec()).unwrap(),
+        },
+    );
+    let err = handle_snapshot(&pre_keygen, &f.context, &bind_cmd, 1)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Before keygen completes"), "{err}");
+
+    // Prepare for a bound (non-unbound) grant is rejected before keygen completes.
+    let action = f.registration.policy.policy.grants["sign"]
+        .operation
+        .exact()
+        .unwrap()
+        .clone();
+    let attempt = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: Some(f.signing.signing_session_id.clone()),
+    };
+    let prepare_cmd = command(
+        &f,
+        Operation::Prepare,
+        Some(("sign", &attempt)),
+        &PrepareEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            binding_receipt: Payload::new(vec![1]).unwrap(),
+            action_id: "sign".into(),
+            attempt: attempt.clone(),
+            action: Some(action),
+            action_parameters: Payload::default(),
+            prior_preparation_receipts: vec![],
+        },
+    );
+    let err = handle_snapshot(&pre_keygen, &f.context, &prepare_cmd, 1)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Before keygen completes"), "{err}");
+
+    // Execute for a bound (non-unbound) grant is also rejected before keygen completes.
+    let execute_cmd = execute_command(
+        &f,
+        "sign",
+        &attempt,
+        Payload::new(vec![1]).unwrap(),
+        proof(),
+    );
+    let err = handle_snapshot(&pre_keygen, &f.context, &execute_cmd, 1)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Before keygen completes"), "{err}");
+}
