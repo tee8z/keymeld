@@ -42,7 +42,7 @@
 
         # Use specific Rust version for reproducible builds. sqlx 0.9 needs 1.94.
         rustToolchain = pkgs.rust-bin.stable."1.94.1".default.override {
-          extensions = [ "rust-src" "rust-analyzer" ];
+          extensions = [ "rust-src" "rust-analyzer" "llvm-tools-preview" ];
         };
 
         craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
@@ -189,6 +189,7 @@
           buildInputs = commonDeps ++ [
             rustToolchain
             pkgs.just
+            pkgs.cargo-machete
             pkgs.cargo-mutants
             pkgs.cargo-nextest
             pkgs.bc
