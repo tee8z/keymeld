@@ -1240,6 +1240,221 @@ mod tests {
             .unwrap() = public(&[11; 32]);
         assert!(changed.roster.verify_aggregates().is_err());
     }
+
+    #[test]
+    fn authorization_checks_reject_every_mismatch_and_allow_exact_boundaries() {
+        assert_eq!(MAX_DEPOSIT_EVIDENCE_BYTES, 65_536);
+
+        let manifest = manifest();
+        let users: Vec<_> = manifest
+            .manifest
+            .participant_verifiers
+            .keys()
+            .cloned()
+            .collect();
+
+        // CBOR round-trip exercises serialize_struct field count with and without deposit_scope.
+        let cbor_none = serde_cbor::to_vec(&manifest.manifest).unwrap();
+        let decoded_none: SessionAuthorizationManifest =
+            serde_cbor::from_slice(&cbor_none).unwrap();
+        assert!(decoded_none.deposit_scope.is_none());
+
+        let mut with_scope = manifest.manifest.clone();
+        with_scope.deposit_scope = Some(DepositScope {
+            deposit_session_id: SessionId::new_v7(),
+            deposit_digest: vec![0xaa; 32],
+            evidence: vec![1, 2, 3],
+        });
+        let cbor_some = serde_cbor::to_vec(&with_scope).unwrap();
+        let decoded_some: SessionAuthorizationManifest =
+            serde_cbor::from_slice(&cbor_some).unwrap();
+        assert_eq!(decoded_some.deposit_scope, with_scope.deposit_scope);
+
+        // EnclaveRecipientAuthorization::verify checks each condition individually, even when
+        // validly signed by the creator.
+        let assignments: BTreeMap<_, _> = users
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (u.clone(), EnclaveId::from(i as u32 + 1)))
+            .collect();
+        let keys = BTreeMap::from([
+            (EnclaveId::from(1), public(&[7; 32])),
+            (EnclaveId::from(2), public(&[8; 32])),
+        ]);
+        let resign_recipients = |mut auth: EnclaveRecipientAuthorization| {
+            let sig = sign_authorization(&[1; 32], "enclave-recipients", &auth.payload()).unwrap();
+            auth.signature = sig;
+            auth
+        };
+        let valid_rec = EnclaveRecipientAuthorization::sign(
+            &manifest,
+            assignments.clone(),
+            keys.clone(),
+            &[1; 32],
+        )
+        .unwrap();
+
+        let mut bad_hash = valid_rec.clone();
+        bad_hash.manifest_hash = vec![0xab; 32];
+        assert!(resign_recipients(bad_hash).verify(&manifest).is_err());
+
+        let mut bad_assigned = valid_rec.clone();
+        bad_assigned
+            .user_enclave_assignments
+            .insert(UserId::new_v7(), EnclaveId::from(1));
+        assert!(resign_recipients(bad_assigned).verify(&manifest).is_err());
+
+        let mut bad_recipients = valid_rec.clone();
+        bad_recipients
+            .user_enclave_assignments
+            .values_mut()
+            .for_each(|id| *id = EnclaveId::from(1));
+        assert!(resign_recipients(bad_recipients).verify(&manifest).is_err());
+
+        let mut noncanonical_key = valid_rec.clone();
+        let uncompressed = PublicKey::from_slice(&public(&[7; 32]))
+            .unwrap()
+            .serialize_uncompressed()
+            .to_vec();
+        noncanonical_key
+            .recipient_public_keys
+            .insert(EnclaveId::from(1), uncompressed);
+        assert!(resign_recipients(noncanonical_key)
+            .verify(&manifest)
+            .is_err());
+
+        let mut dup_key = valid_rec;
+        dup_key
+            .recipient_public_keys
+            .insert(EnclaveId::from(2), public(&[7; 32]));
+        assert!(resign_recipients(dup_key).verify(&manifest).is_err());
+
+        // SignedSessionManifest::verify: missing coordinator with non-empty participants,
+        // and each invalid subset definition condition.
+        let mut no_coord = manifest.manifest.clone();
+        no_coord.coordinator_user_id = UserId::new_v7();
+        assert!(SignedSessionManifest::sign(no_coord, &[1; 32]).is_err());
+
+        let dup_subset_id = Uuid::now_v7();
+        let mut dup_subset = manifest.manifest.clone();
+        dup_subset.subset_definitions = vec![
+            SubsetDefinition {
+                subset_id: dup_subset_id,
+                participants: vec![users[0].clone()],
+            },
+            SubsetDefinition {
+                subset_id: dup_subset_id,
+                participants: vec![users[1].clone()],
+            },
+        ];
+        assert!(SignedSessionManifest::sign(dup_subset, &[1; 32]).is_err());
+
+        let mut empty_subset = manifest.manifest.clone();
+        empty_subset.subset_definitions = vec![SubsetDefinition {
+            subset_id: Uuid::now_v7(),
+            participants: vec![],
+        }];
+        assert!(SignedSessionManifest::sign(empty_subset, &[1; 32]).is_err());
+
+        let mut dup_member = manifest.manifest.clone();
+        dup_member.subset_definitions = vec![SubsetDefinition {
+            subset_id: Uuid::now_v7(),
+            participants: vec![users[0].clone(), users[0].clone()],
+        }];
+        assert!(SignedSessionManifest::sign(dup_member, &[1; 32]).is_err());
+
+        let mut unknown_member = manifest.manifest.clone();
+        unknown_member.subset_definitions = vec![SubsetDefinition {
+            subset_id: Uuid::now_v7(),
+            participants: vec![UserId::new_v7()],
+        }];
+        assert!(SignedSessionManifest::sign(unknown_member, &[1; 32]).is_err());
+
+        // RegistrationEnvelope::verify_for rejects wrong manifest_hash when deposit flag and
+        // keygen_session_id match.
+        let mut bad_reg_ctx = registration(&manifest, users[0].clone(), &[9; 32]);
+        bad_reg_ctx.manifest_hash = vec![0xcd; 32];
+        let bad_reg_env = RegistrationEnvelope::new(bad_reg_ctx, &[9; 32]).unwrap();
+        assert!(bad_reg_env.verify_for(&manifest).is_err());
+
+        // ParticipantApproval::verify exact timestamp boundaries (+30s future, -300s past).
+        let keygen = SessionId::new_v7();
+        let signing = SessionId::new_v7();
+        let items = batch();
+        let approval =
+            ParticipantApproval::sign(&[6; 32], users[0].clone(), &keygen, &signing, 1_000, &items)
+                .unwrap();
+        approval
+            .verify(&public(&[6; 32]), &keygen, &signing, &items, 970)
+            .unwrap();
+        approval
+            .verify(&public(&[6; 32]), &keygen, &signing, &items, 1_300)
+            .unwrap();
+
+        // SignedRoster::verify_registrations rejects extra registrations and mismatched subsets.
+        let mut sub_manifest = manifest.manifest.clone();
+        sub_manifest.subset_definitions.push(SubsetDefinition {
+            subset_id: Uuid::now_v7(),
+            participants: users.clone(),
+        });
+        let sub_manifest = SignedSessionManifest::sign(sub_manifest, &[1; 32]).unwrap();
+        let mut registrations = BTreeMap::new();
+        for user in &users {
+            let (slot_secret, signing_secret) =
+                if user == &sub_manifest.manifest.coordinator_user_id {
+                    ([4; 32], [8; 32])
+                } else {
+                    ([5; 32], [9; 32])
+                };
+            registrations.insert(
+                user.clone(),
+                RegistrationAuthorization::sign(
+                    &slot_secret,
+                    registration(&sub_manifest, user.clone(), &signing_secret),
+                    "aabb",
+                )
+                .unwrap(),
+            );
+        }
+        let participants: BTreeMap<_, _> = registrations
+            .iter()
+            .map(|(u, r)| (u.clone(), r.context.public_key.clone()))
+            .collect();
+        let aggregate = aggregate_keys(participants.values(), &TaprootTweak::None).unwrap();
+        let roster = ParticipantRoster {
+            keygen_session_id: sub_manifest.manifest.keygen_session_id.clone(),
+            manifest_hash: sub_manifest.digest().unwrap(),
+            participants,
+            registrations,
+            aggregate_public_key: aggregate.clone(),
+            subset_aggregate_keys: BTreeMap::from([(
+                sub_manifest.manifest.subset_definitions[0].subset_id,
+                aggregate,
+            )]),
+            subset_definitions: sub_manifest.manifest.subset_definitions.clone(),
+            taproot_tweak: TaprootTweak::None,
+        };
+        let signed_roster = SignedRoster::sign(roster, &[10; 32]).unwrap();
+        signed_roster.verify_registrations(&sub_manifest).unwrap();
+
+        let mut extra_reg = signed_roster.clone();
+        let sample_reg = extra_reg
+            .roster
+            .registrations
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        extra_reg
+            .roster
+            .registrations
+            .insert(UserId::new_v7(), sample_reg);
+        assert!(extra_reg.verify_registrations(&sub_manifest).is_err());
+
+        let mut bad_subsets = signed_roster;
+        bad_subsets.roster.subset_definitions.clear();
+        assert!(bad_subsets.verify_registrations(&sub_manifest).is_err());
+    }
 }
 
 #[cfg(test)]

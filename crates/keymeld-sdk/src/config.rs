@@ -59,3 +59,25 @@ impl Default for HttpConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polling_config_presets_have_distinct_values() {
+        let fast = PollingConfig::fast();
+        assert_eq!(fast.max_attempts, 60);
+        assert_eq!(fast.initial_delay, Duration::from_millis(100));
+        assert_eq!(fast.max_delay, Duration::from_secs(2));
+        assert!((fast.backoff_multiplier - 1.3).abs() < f64::EPSILON);
+        assert!((fast.jitter - 0.1).abs() < f64::EPSILON);
+
+        let patient = PollingConfig::patient();
+        assert_eq!(patient.max_attempts, 240);
+        assert_eq!(patient.initial_delay, Duration::from_millis(500));
+        assert_eq!(patient.max_delay, Duration::from_secs(10));
+        assert!((patient.backoff_multiplier - 1.5).abs() < f64::EPSILON);
+        assert!((patient.jitter - 0.3).abs() < f64::EPSILON);
+    }
+}

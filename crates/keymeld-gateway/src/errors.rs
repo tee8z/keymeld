@@ -294,6 +294,30 @@ mod tests {
     }
 
     #[test]
+    fn retryable_and_invalid_configuration_error_mappings() {
+        assert!(is_retryable_error(&KeyMeldError::EnclaveError(
+            "temporary".to_string()
+        )));
+        assert!(!is_retryable_error(&KeyMeldError::InvalidConfiguration(
+            "bad".to_string()
+        )));
+
+        let invalid_cfg =
+            ApiError::KeyMeld(KeyMeldError::InvalidConfiguration("bad config".to_string()));
+        assert_eq!(invalid_cfg.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            invalid_cfg.client_message(),
+            "Invalid request configuration"
+        );
+        assert!(invalid_cfg.should_log_as_error());
+
+        let enclave_err = ApiError::KeyMeld(KeyMeldError::EnclaveError("busy".to_string()));
+        assert_eq!(enclave_err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(enclave_err.client_message(), "KeyMeld operation failed");
+        assert!(!enclave_err.should_log_as_error());
+    }
+
+    #[test]
     fn sole_writer_errors_map_to_expected_api_errors() {
         assert!(matches!(
             ApiError::from(sole_writer::WriteError::Unavailable),

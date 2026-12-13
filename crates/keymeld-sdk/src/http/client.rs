@@ -707,4 +707,114 @@ mod tests {
         );
         let _ = chunked_thread.join();
     }
+
+    #[tokio::test]
+    async fn with_reqwest_client_uses_supplied_client() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/custom")
+            .match_header("x-custom-client", "supplied")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"ok":true}"#)
+            .create_async()
+            .await;
+
+        let mut default_headers = reqwest::header::HeaderMap::new();
+        default_headers.insert(
+            HeaderName::from_static("x-custom-client"),
+            HeaderValue::from_static("supplied"),
+        );
+        let reqwest_client = reqwest::Client::builder()
+            .default_headers(default_headers)
+            .build()
+            .unwrap();
+        let client = HttpClient::with_reqwest_client(reqwest_client, HttpConfig::default());
+
+        let resp: serde_json::Value = client
+            .get(&format!("{}/custom", server.url()), &[])
+            .await
+            .unwrap();
+        assert_eq!(resp["ok"], true);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn post_bounded_allows_exact_max_bytes_request_and_response() {
+        let mut server = mockito::Server::new_async().await;
+        let payload = serde_json::json!({"ok": true});
+        let exact_bytes = serde_json::to_vec(&payload).unwrap();
+        let exact_len = exact_bytes.len();
+
+        let mock = server
+            .mock("POST", "/exact")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(exact_bytes)
+            .create_async()
+            .await;
+
+        let client = HttpClient::default();
+        let resp: serde_json::Value = client
+            .post_bounded(&format!("{}/exact", server.url()), &payload, exact_len)
+            .await
+            .unwrap();
+        assert_eq!(resp, payload);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn post_json_no_response_sends_body_and_propagates_errors() {
+        let mut server = mockito::Server::new_async().await;
+        let ok_mock = server
+            .mock("POST", "/notify")
+            .match_header("x-test-auth", "tok")
+            .match_body(mockito::Matcher::Json(serde_json::json!({"event": "go"})))
+            .with_status(204)
+            .create_async()
+            .await;
+        let err_mock = server
+            .mock("POST", "/notify-fail")
+            .with_status(500)
+            .with_body("boom")
+            .create_async()
+            .await;
+
+        let client = HttpClient::default();
+        client
+            .post_json_no_response(
+                &format!("{}/notify", server.url()),
+                &serde_json::json!({"event": "go"}),
+                &[("x-test-auth", "tok")],
+            )
+            .await
+            .unwrap();
+        ok_mock.assert_async().await;
+
+        let err = client
+            .post_json_no_response(
+                &format!("{}/notify-fail", server.url()),
+                &serde_json::json!({"event": "fail"}),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SdkError::Api(ApiError::HttpError { status: 500, .. })
+        ));
+        err_mock.assert_async().await;
+    }
+
+    #[test]
+    fn gzip_compress_roundtrips_with_gz_decoder() {
+        use std::io::Read;
+
+        let input = b"keymeld compressed payload test data";
+        let compressed = HttpClient::gzip_compress(input).unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+        let mut decompressed = Vec::new();
+        decoder.read_to_end(&mut decompressed).unwrap();
+        assert_eq!(decompressed, input);
+    }
 }

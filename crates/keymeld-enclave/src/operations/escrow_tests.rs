@@ -1850,3 +1850,1892 @@ async fn handle_snapshot_rejects_bound_operations_before_keygen_completes() {
         .to_string();
     assert!(err.contains("Before keygen completes"), "{err}");
 }
+
+#[test]
+fn escrow_memory_accounting_and_operator_session_counts() {
+    use crate::operations::{
+        context_aware_session::ContextAwareSession,
+        session_context::SessionContext,
+        states::{KeygenStatus, OperatorStatus, SigningStatus},
+        KeygenFailed, KeygenInitialized, SigningFailed, SigningInitialized,
+    };
+
+    let f = fixture(true);
+    let user = f.user.clone();
+    let maker = f.maker.clone();
+    let key_bytes = PublicKeyBytes::new(&public_key(&[14; 32])).unwrap();
+    let key_bytes_2 = PublicKeyBytes::new(&public_key(&[18; 32])).unwrap();
+    let key_bytes_3 = PublicKeyBytes::new(&public_key(&[19; 32])).unwrap();
+
+    // 1. cached_reply_bytes exact formula.
+    let bind_resp = bind(&f);
+    let fake_reply = EscrowResponse {
+        context: bind_resp.context.clone(),
+        output: Payload::new(vec![1u8; 10]).unwrap(),
+        sealed_state: Payload::new(vec![2u8; 20]).unwrap(),
+        enclave_signature: bind_resp.enclave_signature.clone(),
+    };
+    assert_eq!(
+        cached_reply_bytes(&fake_reply),
+        10 + 20 + REPLY_SIGNATURE_BYTES + CACHED_REPLY_OVERHEAD_BYTES
+    );
+
+    // 2. scope_bytes exact formulas for Sign (with and without adaptor) and SignBip340.
+    let sign_action = Action::Sign {
+        scope: SigningScope {
+            session_tweak: KeyTweak::None,
+            batch: vec![
+                SigningItem {
+                    item_id: Uuid::now_v7(),
+                    message_digest: [1; 32],
+                    subset_id: None,
+                    signers: vec![
+                        ScopeSigner {
+                            user_id: user.clone(),
+                            public_key: key_bytes.clone(),
+                        },
+                        ScopeSigner {
+                            user_id: maker.clone(),
+                            public_key: key_bytes_2.clone(),
+                        },
+                    ],
+                    tweak: KeyTweak::None,
+                    adaptor: AdaptorContext::None,
+                },
+                SigningItem {
+                    item_id: Uuid::now_v7(),
+                    message_digest: [2; 32],
+                    subset_id: None,
+                    signers: vec![
+                        ScopeSigner {
+                            user_id: user.clone(),
+                            public_key: key_bytes.clone(),
+                        },
+                        ScopeSigner {
+                            user_id: maker.clone(),
+                            public_key: key_bytes_2,
+                        },
+                        ScopeSigner {
+                            user_id: UserId::new_v7(),
+                            public_key: key_bytes_3.clone(),
+                        },
+                    ],
+                    tweak: KeyTweak::None,
+                    adaptor: AdaptorContext::Single {
+                        adaptor_id: Uuid::now_v7(),
+                        point: key_bytes_3,
+                    },
+                },
+            ],
+        },
+    };
+    let expected_sign_bytes = (size_of::<SigningItem>() + 2 * (size_of::<ScopeSigner>() + 33))
+        + (size_of::<SigningItem>() + 3 * (size_of::<ScopeSigner>() + 33) + 33);
+    assert_eq!(scope_bytes(&sign_action), expected_sign_bytes);
+
+    let bip340_action = Action::SignBip340 {
+        scope: escrow::Bip340Scope {
+            public_key: key_bytes,
+            items: (0..3)
+                .map(|i| Bip340Item {
+                    item_id: Uuid::now_v7(),
+                    digest: [i as u8; 32],
+                })
+                .collect(),
+        },
+    };
+    assert_eq!(
+        scope_bytes(&bip340_action),
+        33 + 3 * size_of::<Bip340Item>()
+    );
+
+    // 3. EscrowSessionState::memory_usage exact accounting across all 8 fields.
+    let escrow_state = Arc::new(EscrowSessionState::default());
+    let binding = Arc::new(Binding {
+        context: f.registration.policy.policy.context.clone(),
+        policy_digest: [5; 32],
+        enclave_id: f.context.enclave_id,
+        participant_policy_digests: BTreeMap::from([(user.clone(), [1; 32]), (maker, [2; 32])]),
+        application_state: Payload::new(vec![9u8; 11]).unwrap(),
+        keygen_session_id: None,
+    });
+    let prepared = Arc::new(PreparedAction {
+        binding: binding.clone(),
+        action_id: "sign".into(),
+        attempt: ActionAttempt {
+            attempt_id: Uuid::now_v7(),
+            signing_session_id: Some(SessionId::new_v7()),
+        },
+        action: sign_action,
+        application_state: Payload::new(vec![3u8; 7]).unwrap(),
+        output: Payload::new(vec![4u8; 13]).unwrap(),
+        predecessor: None,
+        generation: 0,
+    });
+    let executed = Arc::new(ExecutedAction {
+        prepared: prepared.clone(),
+        execution_digest: [8; 32],
+        original_request_id: Uuid::now_v7(),
+        original_request_digest: [9; 32],
+        output: ExecutionOutput::SigningPermit {
+            signing_session_id: SessionId::new_v7(),
+            scope_digest: [6; 32],
+        },
+    });
+    {
+        let mut st = escrow_state.inner.lock().unwrap();
+        st.cached_response_bytes = 500;
+        st.required_bindings.insert(user.clone(), binding);
+        st.preparations
+            .insert((user.clone(), "sign".into()), prepared.clone());
+        st.executions
+            .insert((user.clone(), "sign".into()), executed);
+        st.execution_receipts.insert(
+            (user.clone(), "sign".into()),
+            Arc::new(Payload::new(vec![1u8; 19]).unwrap()),
+        );
+        st.permits.insert(
+            (SessionId::new_v7(), user),
+            SigningPermit {
+                prepared: prepared.clone(),
+            },
+        );
+    }
+    let usage = escrow_state.memory_usage().unwrap();
+    assert_eq!(usage.response_bytes, 500);
+    assert_eq!(usage.preparations, 1);
+    assert_eq!(usage.executions, 1);
+    assert_eq!(usage.receipt_bytes, 19);
+    assert_eq!(usage.permits, 1);
+    assert_eq!(
+        usage.prepared_bytes,
+        size_of::<PreparedAction>() + 4 + 7 + 13
+    );
+    assert_eq!(usage.scope_bytes, expected_sign_bytes);
+    assert_eq!(
+        usage.binding_bytes,
+        size_of::<Binding>() + 11 + 2 * (size_of::<UserId>() + 32)
+    );
+
+    // 4. EnclaveOperator::session_counts aggregates every session category and escrow usage.
+    let operator = crate::operator::EnclaveOperator::new(f.context.enclave_id).unwrap();
+    let shared_ctx = Arc::new(std::sync::RwLock::new(f.context.clone()));
+
+    let sid_done_1 = SessionId::new_v7();
+    let mut proc1 = MusigProcessor::new(&sid_done_1, TaprootTweak::None, None, vec![]);
+    proc1.session_metadata.escrow_state = escrow_state;
+    operator.sessions.insert(
+        sid_done_1.clone(),
+        ContextAwareSession::new(
+            OperatorStatus::Keygen(KeygenStatus::Completed(Completed::new(
+                sid_done_1.clone(),
+                SessionSecret::new_random(),
+                None,
+                SystemTime::now(),
+                vec![],
+                vec![],
+                proc1,
+            ))),
+            SessionContext::new_keygen(sid_done_1),
+            shared_ctx.clone(),
+        ),
+    );
+
+    // Second completed keygen with locked escrow_state so memory_usage() returns None.
+    let sid_done_2 = SessionId::new_v7();
+    let locked_escrow = Arc::new(EscrowSessionState::default());
+    let mut proc2 = MusigProcessor::new(&sid_done_2, TaprootTweak::None, None, vec![]);
+    proc2.session_metadata.escrow_state = locked_escrow.clone();
+    operator.sessions.insert(
+        sid_done_2.clone(),
+        ContextAwareSession::new(
+            OperatorStatus::Keygen(KeygenStatus::Completed(Completed::new(
+                sid_done_2.clone(),
+                SessionSecret::new_random(),
+                None,
+                SystemTime::now(),
+                vec![],
+                vec![],
+                proc2,
+            ))),
+            SessionContext::new_keygen(sid_done_2),
+            shared_ctx.clone(),
+        ),
+    );
+
+    let sid_kg_failed = SessionId::new_v7();
+    operator.sessions.insert(
+        sid_kg_failed.clone(),
+        ContextAwareSession::new(
+            OperatorStatus::Keygen(KeygenStatus::Failed(KeygenFailed::new(
+                sid_kg_failed.clone(),
+                SystemTime::now(),
+                "boom".into(),
+            ))),
+            SessionContext::new_keygen(sid_kg_failed),
+            shared_ctx.clone(),
+        ),
+    );
+
+    let sid_kg_reg = SessionId::new_v7();
+    operator.sessions.insert(
+        sid_kg_reg.clone(),
+        ContextAwareSession::new(
+            OperatorStatus::Keygen(KeygenStatus::Initialized(KeygenInitialized::new(
+                sid_kg_reg.clone(),
+            ))),
+            SessionContext::new_keygen(sid_kg_reg),
+            shared_ctx.clone(),
+        ),
+    );
+
+    let sid_sig_fin = SessionId::new_v7();
+    operator.sessions.insert(
+        sid_sig_fin.clone(),
+        ContextAwareSession::new(
+            OperatorStatus::Signing(SigningStatus::Failed(SigningFailed::new(
+                sid_sig_fin.clone(),
+                SystemTime::now(),
+                "done".into(),
+            ))),
+            SessionContext::new_signing(sid_sig_fin.clone(), SessionId::new_v7(), vec![]),
+            shared_ctx.clone(),
+        ),
+    );
+
+    let sid_sig_act = SessionId::new_v7();
+    let sig_proc = MusigProcessor::new(&sid_sig_act, TaprootTweak::None, None, vec![]);
+    operator.sessions.insert(
+        sid_sig_act.clone(),
+        ContextAwareSession::new(
+            OperatorStatus::Signing(SigningStatus::Initialized(SigningInitialized::new(
+                sid_sig_act.clone(),
+                SessionSecret::new_random(),
+                None,
+                sig_proc,
+            ))),
+            SessionContext::new_signing(sid_sig_act, SessionId::new_v7(), vec![]),
+            shared_ctx,
+        ),
+    );
+
+    let _busy_guard = locked_escrow.inner.lock().unwrap();
+    let counts = operator.session_counts();
+    assert_eq!(counts.keygen_completed, 2);
+    assert_eq!(counts.keygen_failed, 1);
+    assert_eq!(counts.keygen_registering, 1);
+    assert_eq!(counts.signing_finished, 1);
+    assert_eq!(counts.signing_active, 1);
+    assert_eq!(counts.escrow_unavailable, 1);
+    assert_eq!(counts.escrow, usage);
+}
+
+#[test]
+fn escrow_registration_tweak_scope_and_seal_state_boundaries() {
+    let f = fixture(true);
+    let metadata = f.completed.musig_processor().get_session_metadata_public();
+    let manifest = metadata.authorization_manifest.as_ref().unwrap();
+    let secret = f.completed.session_secret();
+
+    // validate_registration rejects wrong participant key.
+    assert!(
+        validate_registration(manifest, &f.user, &public_key(&[99; 32]), &f.registration).is_err()
+    );
+
+    // decrypt_tweak exact 4096 boundary vs > 4096.
+    let at_4096 = "00".repeat(2048);
+    assert_eq!(at_4096.len(), 4096);
+    let err_at = decrypt_tweak(&at_4096, secret, "taproot_tweak")
+        .unwrap_err()
+        .to_string();
+    assert!(!err_at.contains("exceeds size limit"), "{err_at}");
+    let over_4096 = "00".repeat(2049);
+    let err_over = decrypt_tweak(&over_4096, secret, "taproot_tweak")
+        .unwrap_err()
+        .to_string();
+    assert!(err_over.contains("exceeds size limit"), "{err_over}");
+
+    // signing_scope: empty, exact MAX_BATCH_ITEMS, MAX_BATCH_ITEMS + 1.
+    let mut empty_cmd = f.signing.clone();
+    empty_cmd.batch_items.clear();
+    assert!(signing_scope(metadata, secret, &empty_cmd, &f.user).is_err());
+
+    let mut max_cmd = f.signing.clone();
+    let template_item = max_cmd.batch_items[0].clone();
+    max_cmd.batch_items = (0..escrow::MAX_BATCH_ITEMS)
+        .map(|i| {
+            let mut it = template_item.clone();
+            it.batch_item_id = Uuid::from_u128((i as u128) + 100);
+            it
+        })
+        .collect();
+    assert_eq!(
+        signing_scope(metadata, secret, &max_cmd, &f.user)
+            .unwrap()
+            .batch
+            .len(),
+        escrow::MAX_BATCH_ITEMS
+    );
+    let mut extra_item = template_item.clone();
+    extra_item.batch_item_id = Uuid::from_u128(999_999);
+    max_cmd.batch_items.push(extra_item);
+    assert!(signing_scope(metadata, secret, &max_cmd, &f.user).is_err());
+
+    // Duplicate item_id, encrypted_message length boundary (MAX_PAYLOAD_BYTES * 3),
+    // encrypted_adaptor_configs length boundary (16384).
+    let mut dup_cmd = f.signing.clone();
+    dup_cmd.batch_items.push(template_item.clone());
+    assert!(signing_scope(metadata, secret, &dup_cmd, &f.user)
+        .unwrap_err()
+        .to_string()
+        .contains("Duplicate or oversized"));
+
+    let mut msg_at = f.signing.clone();
+    msg_at.batch_items[0].encrypted_message = "0".repeat(escrow::MAX_PAYLOAD_BYTES * 3);
+    let err = signing_scope(metadata, secret, &msg_at, &f.user)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("Duplicate or oversized"), "{err}");
+
+    let mut msg_over = f.signing.clone();
+    msg_over.batch_items[0].encrypted_message = "0".repeat(escrow::MAX_PAYLOAD_BYTES * 3 + 2);
+    let err = signing_scope(metadata, secret, &msg_over, &f.user)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Duplicate or oversized"), "{err}");
+
+    let mut adp_at = f.signing.clone();
+    adp_at.batch_items[0].encrypted_adaptor_configs = Some("0".repeat(16384));
+    let err = signing_scope(metadata, secret, &adp_at, &f.user)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("Duplicate or oversized"), "{err}");
+
+    let mut adp_over = f.signing.clone();
+    adp_over.batch_items[0].encrypted_adaptor_configs = Some("0".repeat(16386));
+    let err = signing_scope(metadata, secret, &adp_over, &f.user)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Duplicate or oversized"), "{err}");
+
+    // Empty decrypted message rejected.
+    let mut empty_msg = f.signing.clone();
+    empty_msg.batch_items[0].encrypted_message = secret
+        .encrypt(b"", "session_data")
+        .unwrap()
+        .to_hex()
+        .unwrap();
+    assert!(signing_scope(metadata, secret, &empty_msg, &f.user)
+        .unwrap_err()
+        .to_string()
+        .contains("Invalid escrow message size"));
+
+    // Adaptor configs: 1 valid Single without hints -> Ok; 2 Single -> Err; 1 Single with hints -> Err.
+    let pt_hex = hex::encode(public_key(&[25; 32]));
+    let enc_adaptors = |cfgs: &[AdaptorConfig]| {
+        secret
+            .encrypt(&serde_json::to_vec(cfgs).unwrap(), "adaptor_configs")
+            .unwrap()
+            .to_hex()
+            .unwrap()
+    };
+    let cfg1 = AdaptorConfig::single(pt_hex.clone());
+    let cfg2 = AdaptorConfig::single(pt_hex);
+    let mut ok_adp = f.signing.clone();
+    ok_adp.batch_items[0].encrypted_adaptor_configs =
+        Some(enc_adaptors(std::slice::from_ref(&cfg1)));
+    signing_scope(metadata, secret, &ok_adp, &f.user).unwrap();
+
+    let mut two_adp = f.signing.clone();
+    two_adp.batch_items[0].encrypted_adaptor_configs = Some(enc_adaptors(&[cfg1.clone(), cfg2]));
+    assert!(signing_scope(metadata, secret, &two_adp, &f.user).is_err());
+
+    let mut hint_adp = f.signing.clone();
+    let cfg_hint = cfg1.with_hints(vec![keymeld_core::protocol::AdaptorHint::Hash(vec![1; 32])]);
+    hint_adp.batch_items[0].encrypted_adaptor_configs =
+        Some(enc_adaptors(std::slice::from_ref(&cfg_hint)));
+    assert!(signing_scope(metadata, secret, &hint_adp, &f.user).is_err());
+
+    // Non-subset item may override session tweak.
+    let mut override_tweak = f.signing.clone();
+    override_tweak.batch_items[0].subset_id = None;
+    override_tweak.batch_items[0].encrypted_taproot_tweak = secret
+        .encrypt_value(&TaprootTweak::UnspendableTaproot, "session_data")
+        .unwrap()
+        .to_hex()
+        .unwrap();
+    signing_scope(metadata, secret, &override_tweak, &f.user).unwrap();
+
+    // seal_state exact MAX_PAYLOAD_BYTES succeeds; MAX_PAYLOAD_BYTES + 1 fails.
+    let mut sized_binding = Binding {
+        context: f.registration.policy.policy.context.clone(),
+        policy_digest: [5; 32],
+        enclave_id: f.context.enclave_id,
+        participant_policy_digests: BTreeMap::new(),
+        application_state: Payload::new(vec![0u8; 6_000_000]).unwrap(),
+        keygen_session_id: None,
+    };
+    sized_binding.context.application.namespace = "a".to_string();
+    let probe_env = SealedEnvelope {
+        schema_version: escrow::SCHEMA_VERSION,
+        enclave_id: f.context.enclave_id,
+        state: SealedState::Bound {
+            binding: Arc::new(sized_binding.clone()),
+        },
+    };
+    let probe_len = serde_json::to_vec(&probe_env).unwrap().len();
+    let needed = escrow::MAX_PAYLOAD_BYTES - probe_len;
+    let extra_raw = (needed / 4) * 3;
+    let rem = needed % 4;
+    sized_binding.application_state = Payload::new(vec![0u8; 6_000_000 + extra_raw]).unwrap();
+    sized_binding.context.application.namespace = "a".repeat(1 + rem);
+    let exact_env = SealedEnvelope {
+        schema_version: escrow::SCHEMA_VERSION,
+        enclave_id: f.context.enclave_id,
+        state: SealedState::Bound {
+            binding: Arc::new(sized_binding.clone()),
+        },
+    };
+    assert_eq!(
+        serde_json::to_vec(&exact_env).unwrap().len(),
+        escrow::MAX_PAYLOAD_BYTES
+    );
+    seal_state(
+        &f.context,
+        SealedState::Bound {
+            binding: Arc::new(sized_binding.clone()),
+        },
+    )
+    .unwrap();
+
+    sized_binding.context.application.namespace.push('a');
+    assert!(seal_state(
+        &f.context,
+        SealedState::Bound {
+            binding: Arc::new(sized_binding),
+        },
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("exceeds size limit"));
+}
+
+#[tokio::test]
+async fn escrow_internal_validators_ledger_installers_and_roster_checks() {
+    let f = fixture_with_preparation(true, false, false, true);
+    let policy = &f.registration.policy;
+    let sign_action = policy.policy.grants["sign"]
+        .operation
+        .exact()
+        .unwrap()
+        .clone();
+    let secret_action = policy.policy.grants["secret"]
+        .operation
+        .exact()
+        .unwrap()
+        .clone();
+
+    let binding = Arc::new(Binding {
+        context: policy.policy.context.clone(),
+        policy_digest: policy.policy.digest().unwrap(),
+        enclave_id: f.context.enclave_id,
+        participant_policy_digests: BTreeMap::new(),
+        application_state: Payload::default(),
+        keygen_session_id: None,
+    });
+    let bind_cmd = command(
+        &f,
+        Operation::Bind,
+        None,
+        &BindEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            policy: policy.clone(),
+            application_context: Payload::new(b"approved document".to_vec()).unwrap(),
+            participant_policies: BTreeMap::new(),
+            binding_data: Payload::default(),
+        },
+    );
+
+    // 1. validate_binding rejects each individual field mismatch.
+    validate_binding(&binding, &bind_cmd).unwrap();
+    let mut bad_ctx = (*binding).clone();
+    bad_ctx.context.escrow_id = Uuid::now_v7();
+    assert!(validate_binding(&bad_ctx, &bind_cmd).is_err());
+    let mut bad_dig = (*binding).clone();
+    bad_dig.policy_digest[0] ^= 1;
+    assert!(validate_binding(&bad_dig, &bind_cmd).is_err());
+    let mut bad_kg = (*binding).clone();
+    bad_kg.keygen_session_id = Some(SessionId::new_v7());
+    assert!(validate_binding(&bad_kg, &bind_cmd).is_err());
+
+    // 2. validate_prepared rejects unauthorized predecessors and bad generation/predecessor pairs.
+    let f_single = fixture(true);
+    let single_pol = &f_single.registration.policy;
+    let single_binding = Arc::new(Binding {
+        context: single_pol.policy.context.clone(),
+        policy_digest: single_pol.policy.digest().unwrap(),
+        enclave_id: f_single.context.enclave_id,
+        participant_policy_digests: BTreeMap::new(),
+        application_state: Payload::default(),
+        keygen_session_id: None,
+    });
+    let sign_att = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: Some(SessionId::new_v7()),
+    };
+    let sign_cmd = command(
+        &f_single,
+        Operation::Prepare,
+        Some(("sign", &sign_att)),
+        &(),
+    );
+    let bad_sign_pred = PreparedAction {
+        binding: single_binding.clone(),
+        action_id: "sign".into(),
+        attempt: sign_att,
+        action: single_pol.policy.grants["sign"]
+            .operation
+            .exact()
+            .unwrap()
+            .clone(),
+        application_state: Payload::default(),
+        output: Payload::default(),
+        predecessor: Some([1; 32]),
+        generation: 1,
+    };
+    assert!(validate_prepared(&bad_sign_pred, &sign_cmd, single_pol).is_err());
+
+    let sec_att = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: None,
+    };
+    let sec_cmd = command(
+        &f_single,
+        Operation::Prepare,
+        Some(("secret", &sec_att)),
+        &(),
+    );
+    let bad_sec_pred = PreparedAction {
+        binding: single_binding.clone(),
+        action_id: "secret".into(),
+        attempt: sec_att.clone(),
+        action: single_pol.policy.grants["secret"]
+            .operation
+            .exact()
+            .unwrap()
+            .clone(),
+        application_state: Payload::default(),
+        output: Payload::default(),
+        predecessor: Some([1; 32]),
+        generation: 1,
+    };
+    assert!(validate_prepared(&bad_sec_pred, &sec_cmd, single_pol).is_err());
+
+    let bad_gen_no_pred = PreparedAction {
+        predecessor: None,
+        generation: 1,
+        ..bad_sec_pred
+    };
+    assert!(validate_prepared(&bad_gen_no_pred, &sec_cmd, single_pol).is_err());
+
+    let renew_att = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: None,
+    };
+    let renew_cmd = command(&f, Operation::Prepare, Some(("secret", &renew_att)), &());
+    let exhausted_gen = PreparedAction {
+        binding: binding.clone(),
+        action_id: "secret".into(),
+        attempt: renew_att.clone(),
+        action: secret_action.clone(),
+        application_state: Payload::default(),
+        output: Payload::default(),
+        predecessor: Some([1; 32]),
+        generation: escrow::MAX_PREPARATIONS_PER_ACTION,
+    };
+    assert!(validate_prepared(&exhausted_gen, &renew_cmd, policy).is_err());
+
+    // 3. install_preparation checks renewable execution freeze, same_action, successor chain,
+    //    and non-renewable Sign repetition rules.
+    let p_sec_0 = Arc::new(PreparedAction {
+        binding: binding.clone(),
+        action_id: "secret".into(),
+        attempt: renew_att,
+        action: secret_action.clone(),
+        application_state: Payload::default(),
+        output: Payload::default(),
+        predecessor: None,
+        generation: 0,
+    });
+    let p_sec_1 = Arc::new(PreparedAction {
+        binding: binding.clone(),
+        action_id: "secret".into(),
+        attempt: ActionAttempt {
+            attempt_id: Uuid::now_v7(),
+            signing_session_id: None,
+        },
+        action: secret_action.clone(),
+        application_state: Payload::default(),
+        output: Payload::default(),
+        predecessor: Some(preparation_digest(&p_sec_0).unwrap()),
+        generation: 1,
+    });
+
+    // Renewable execution freeze: select_for_execution=true with exact executed.prepared succeeds,
+    // false fails, and different prepared fails.
+    let mut st = SessionState::default();
+    st.executions.insert(
+        (f.user.clone(), "secret".into()),
+        Arc::new(ExecutedAction {
+            prepared: p_sec_0.clone(),
+            execution_digest: [1; 32],
+            original_request_id: Uuid::now_v7(),
+            original_request_digest: [2; 32],
+            output: ExecutionOutput::SigningPermit {
+                signing_session_id: SessionId::new_v7(),
+                scope_digest: [3; 32],
+            },
+        }),
+    );
+    install_preparation(&mut st, p_sec_0.clone(), policy, true).unwrap();
+    assert!(install_preparation(&mut st, p_sec_0.clone(), policy, false).is_err());
+    assert!(install_preparation(&mut st, p_sec_1.clone(), policy, true).is_err());
+
+    // Same binding + different action rejected even when select_for_execution=true.
+    let mut st = SessionState::default();
+    st.preparations
+        .insert((f.user.clone(), "secret".into()), p_sec_0.clone());
+    let diff_action = Arc::new(PreparedAction {
+        action: Action::ReleaseSecret {
+            name: "document-key".into(),
+            recipient: Recipient {
+                encryption_public_key: PublicKeyBytes::new(&public_key(&[29; 32])).unwrap(),
+            },
+        },
+        ..(*p_sec_1).clone()
+    });
+    assert!(install_preparation(&mut st, diff_action, policy, true).is_err());
+
+    // Successor validation on renewable (select_for_execution=false): bad predecessor, bad gen,
+    // same attempt_id all fail; valid successor succeeds.
+    let bad_pred = Arc::new(PreparedAction {
+        predecessor: Some([0; 32]),
+        ..(*p_sec_1).clone()
+    });
+    assert!(install_preparation(&mut st, bad_pred, policy, false).is_err());
+    let bad_gen = Arc::new(PreparedAction {
+        generation: 2,
+        ..(*p_sec_1).clone()
+    });
+    assert!(install_preparation(&mut st, bad_gen, policy, false).is_err());
+    let same_att = Arc::new(PreparedAction {
+        attempt: p_sec_0.attempt.clone(),
+        ..(*p_sec_1).clone()
+    });
+    assert!(install_preparation(&mut st, same_att, policy, false).is_err());
+    install_preparation(&mut st, p_sec_1, policy, false).unwrap();
+
+    // Non-renewable Sign repetition in install_preparation: valid successor succeeds;
+    // invalid successor, non-Sign, or same signing_session_id fails.
+    let s1 = SessionId::new_v7();
+    let s2 = SessionId::new_v7();
+    let p_sign_0 = Arc::new(PreparedAction {
+        binding: binding.clone(),
+        action_id: "sign".into(),
+        attempt: ActionAttempt {
+            attempt_id: Uuid::now_v7(),
+            signing_session_id: Some(s1.clone()),
+        },
+        action: sign_action.clone(),
+        application_state: Payload::default(),
+        output: Payload::default(),
+        predecessor: None,
+        generation: 0,
+    });
+    let p_sign_1 = Arc::new(PreparedAction {
+        binding: binding.clone(),
+        action_id: "sign".into(),
+        attempt: ActionAttempt {
+            attempt_id: Uuid::now_v7(),
+            signing_session_id: Some(s2.clone()),
+        },
+        action: sign_action.clone(),
+        application_state: Payload::default(),
+        output: Payload::default(),
+        predecessor: Some(preparation_digest(&p_sign_0).unwrap()),
+        generation: 1,
+    });
+    let mut st = SessionState::default();
+    st.preparations
+        .insert((f.user.clone(), "sign".into()), p_sign_0.clone());
+    assert!(install_preparation(
+        &mut st,
+        Arc::new(PreparedAction {
+            predecessor: Some([0; 32]),
+            ..(*p_sign_1).clone()
+        }),
+        policy,
+        false,
+    )
+    .is_err());
+    assert!(install_preparation(
+        &mut st,
+        Arc::new(PreparedAction {
+            attempt: ActionAttempt {
+                attempt_id: Uuid::now_v7(),
+                signing_session_id: Some(s1.clone()),
+            },
+            ..(*p_sign_1).clone()
+        }),
+        policy,
+        false,
+    )
+    .is_err());
+    install_preparation(&mut st, p_sign_1.clone(), policy, false).unwrap();
+
+    // 4. validate_live_execution and install_execution checks.
+    let live_state = EscrowSessionState::default();
+    let exec_0 = Arc::new(ExecutedAction {
+        prepared: p_sign_0.clone(),
+        execution_digest: [10; 32],
+        original_request_id: Uuid::now_v7(),
+        original_request_digest: [11; 32],
+        output: ExecutionOutput::SigningPermit {
+            signing_session_id: s1.clone(),
+            scope_digest: [12; 32],
+        },
+    });
+    live_state
+        .inner
+        .lock()
+        .unwrap()
+        .executions
+        .insert((f.user.clone(), "sign".into()), exec_0.clone());
+
+    let mut alt_sign_action = sign_action.clone();
+    if let Action::Sign { ref mut scope } = alt_sign_action {
+        scope.batch[0].message_digest = [0x99; 32];
+    }
+    let bad_live_cases = [
+        PreparedAction {
+            predecessor: None,
+            ..(*p_sign_1).clone()
+        },
+        PreparedAction {
+            action: secret_action,
+            ..(*p_sign_1).clone()
+        },
+        PreparedAction {
+            action: alt_sign_action.clone(),
+            ..(*p_sign_1).clone()
+        },
+        PreparedAction {
+            attempt: ActionAttempt {
+                attempt_id: Uuid::now_v7(),
+                signing_session_id: Some(s1.clone()),
+            },
+            ..(*p_sign_1).clone()
+        },
+    ];
+    for candidate in &bad_live_cases {
+        assert!(validate_live_execution(&live_state, candidate, policy).is_err());
+    }
+    validate_live_execution(&live_state, &p_sign_1, policy).unwrap();
+
+    let mut st = SessionState::default();
+    install_execution(&mut st, exec_0, policy).unwrap();
+    // Same prepared with different execution_digest must fail.
+    let diff_digest_exec = Arc::new(ExecutedAction {
+        prepared: p_sign_0.clone(),
+        execution_digest: [99; 32],
+        original_request_id: Uuid::now_v7(),
+        original_request_digest: [11; 32],
+        output: ExecutionOutput::SigningPermit {
+            signing_session_id: s1.clone(),
+            scope_digest: [12; 32],
+        },
+    });
+    assert!(install_execution(&mut st, diff_digest_exec, policy).is_err());
+    for candidate in bad_live_cases {
+        let bad_exec = Arc::new(ExecutedAction {
+            prepared: Arc::new(candidate),
+            execution_digest: [44; 32],
+            original_request_id: Uuid::now_v7(),
+            original_request_digest: [45; 32],
+            output: ExecutionOutput::SigningPermit {
+                signing_session_id: s2.clone(),
+                scope_digest: [46; 32],
+            },
+        });
+        assert!(install_execution(&mut st, bad_exec, policy).is_err());
+    }
+
+    // Permit collision on same signing_session_id under another action_id:
+    // (a) same policy_digest, different action; (b) different policy_digest, same action.
+    let permit_diff_action = Arc::new(ExecutedAction {
+        prepared: Arc::new(PreparedAction {
+            action_id: "sign-2".into(),
+            action: alt_sign_action,
+            ..(*p_sign_0).clone()
+        }),
+        execution_digest: [50; 32],
+        original_request_id: Uuid::now_v7(),
+        original_request_digest: [51; 32],
+        output: ExecutionOutput::SigningPermit {
+            signing_session_id: s1.clone(),
+            scope_digest: [52; 32],
+        },
+    });
+    assert!(install_execution(&mut st, permit_diff_action, policy).is_err());
+    let mut diff_pol_binding = (*binding).clone();
+    diff_pol_binding.policy_digest[0] ^= 0xff;
+    let permit_diff_policy = Arc::new(ExecutedAction {
+        prepared: Arc::new(PreparedAction {
+            binding: Arc::new(diff_pol_binding),
+            action_id: "sign-3".into(),
+            ..(*p_sign_0).clone()
+        }),
+        execution_digest: [60; 32],
+        original_request_id: Uuid::now_v7(),
+        original_request_digest: [61; 32],
+        output: ExecutionOutput::SigningPermit {
+            signing_session_id: s1,
+            scope_digest: [62; 32],
+        },
+    });
+    assert!(install_execution(&mut st, permit_diff_policy, policy).is_err());
+
+    // 5. validate_roster checks participant key mismatch, empty local set, and policy digest guard.
+    let mut roster_binding = (*binding).clone();
+    roster_binding
+        .participant_policy_digests
+        .insert(f.user.clone(), policy.policy.digest().unwrap());
+    validate_roster(f.completed.musig_processor(), &roster_binding).unwrap();
+
+    let mut wrong_digest_binding = roster_binding.clone();
+    wrong_digest_binding
+        .participant_policy_digests
+        .insert(f.user.clone(), [0xff; 32]);
+    assert!(validate_roster(f.completed.musig_processor(), &wrong_digest_binding).is_err());
+
+    let snap_bad_key = EscrowSessionSnapshot::new(&f.completed);
+    let mut bad_key_proc = snap_bad_key.processor;
+    bad_key_proc
+        .session_metadata
+        .participant_public_keys
+        .insert(
+            f.user.clone(),
+            secp256k1::PublicKey::from_slice(&public_key(&[99; 32])).unwrap(),
+        );
+    assert!(validate_roster(&bad_key_proc, &roster_binding).is_err());
+
+    let snap_empty_local = EscrowSessionSnapshot::new(&f.completed);
+    let mut empty_local_proc = snap_empty_local.processor;
+    empty_local_proc.user_sessions.clear();
+    let mut other_enclave_binding = roster_binding;
+    other_enclave_binding.enclave_id = keymeld_core::EnclaveId::new(99);
+    assert!(validate_roster(&empty_local_proc, &other_enclave_binding).is_err());
+
+    // 6. verify_execution returns "Verifier evidence is required" for VerifierRule + None proof.
+    let f_app = fixture_inner(true, true);
+    let app_pol = &f_app.registration.policy;
+    let app_manifest = f_app
+        .completed
+        .musig_processor()
+        .get_session_metadata_public()
+        .authorization_manifest
+        .as_ref()
+        .unwrap();
+    let app_sign_action = Action::Sign {
+        scope: signing_scope(
+            f_app
+                .completed
+                .musig_processor()
+                .get_session_metadata_public(),
+            f_app.completed.session_secret(),
+            &f_app.signing,
+            &f_app.user,
+        )
+        .unwrap(),
+    };
+    let app_prep = PreparedAction {
+        binding: Arc::new(Binding {
+            context: app_pol.policy.context.clone(),
+            policy_digest: app_pol.policy.digest().unwrap(),
+            enclave_id: f_app.context.enclave_id,
+            participant_policy_digests: BTreeMap::new(),
+            application_state: Payload::default(),
+            keygen_session_id: None,
+        }),
+        action_id: "sign".into(),
+        attempt: ActionAttempt {
+            attempt_id: Uuid::now_v7(),
+            signing_session_id: Some(SessionId::new_v7()),
+        },
+        action: app_sign_action,
+        application_state: Payload::default(),
+        output: Payload::default(),
+        predecessor: None,
+        generation: 0,
+    };
+    let err = verify_execution(
+        &f_app.context,
+        app_manifest,
+        app_pol,
+        &app_prep,
+        &ConditionProof::None,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("Verifier evidence is required"), "{err}");
+}
+
+#[tokio::test]
+async fn handle_snapshot_session_checks_cache_epochs_budgets_and_execution_branches() {
+    // 1. Session/scope checks (lines 1293, 1294) and policy mismatch (line 1338).
+    let f = fixture(true);
+    let make_bind_req = || BindEscrowRequest {
+        schema_version: escrow::SCHEMA_VERSION,
+        policy: f.registration.policy.clone(),
+        application_context: Payload::new(b"approved document".to_vec()).unwrap(),
+        participant_policies: BTreeMap::new(),
+        binding_data: Payload::default(),
+    };
+    let sign_custom_cmd = |ctx: RequestContext, req: &BindEscrowRequest| {
+        let pt = Zeroizing::new(serde_json::to_vec(req).unwrap());
+        let enc = f
+            .completed
+            .session_secret()
+            .encrypt(&pt, "escrow-request-v1")
+            .unwrap();
+        EscrowCommand::sign(
+            ctx,
+            Payload::new(enc.to_bytes().unwrap()).unwrap(),
+            &[12; 32],
+        )
+        .unwrap()
+    };
+
+    // 1a. manifest.keygen_session_id != completed.session_id while command.session_id == completed.session_id.
+    let alt_session = SessionId::new_v7();
+    let alt_snap = EscrowSessionSnapshot::from_parts(
+        &alt_session,
+        f.completed.session_secret(),
+        f.completed.musig_processor(),
+        true,
+    );
+    let mut ctx_alt = RequestContext {
+        schema_version: escrow::SCHEMA_VERSION,
+        operation: Operation::Bind,
+        escrow: f.registration.policy.policy.context.clone(),
+        policy_digest: f.registration.policy.policy.digest().unwrap(),
+        request_id: Uuid::now_v7(),
+        action_id: None,
+        attempt: None,
+        keygen_session_id: Some(alt_session),
+    };
+    let cmd_alt = sign_custom_cmd(ctx_alt.clone(), &make_bind_req());
+    assert!(handle_snapshot(&alt_snap, &f.context, &cmd_alt, 1)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("belongs to another keygen session"));
+
+    // 1b. command.context.escrow.keygen_session_id != scope_session_id while session_id matches.
+    let snap = EscrowSessionSnapshot::new(&f.completed);
+    ctx_alt.keygen_session_id = Some(f.completed.session_id.clone());
+    ctx_alt.escrow.keygen_session_id = SessionId::new_v7();
+    let cmd_wrong_scope = sign_custom_cmd(ctx_alt, &make_bind_req());
+    assert!(handle_snapshot(&snap, &f.context, &cmd_wrong_scope, 1)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("belongs to another keygen session"));
+
+    // 1c. Policy mismatch: wrong policy_digest only, then wrong escrow_id only.
+    let mut ctx_bad_dig = RequestContext {
+        schema_version: escrow::SCHEMA_VERSION,
+        operation: Operation::Bind,
+        escrow: f.registration.policy.policy.context.clone(),
+        policy_digest: [0xee; 32],
+        request_id: Uuid::now_v7(),
+        action_id: None,
+        attempt: None,
+        keygen_session_id: None,
+    };
+    let cmd_bad_dig = sign_custom_cmd(ctx_bad_dig.clone(), &make_bind_req());
+    assert!(handle_snapshot(&snap, &f.context, &cmd_bad_dig, 1)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("differs from registered immutable policy"));
+
+    ctx_bad_dig.policy_digest = f.registration.policy.policy.digest().unwrap();
+    ctx_bad_dig.escrow.escrow_id = Uuid::now_v7();
+    let cmd_bad_escrow = sign_custom_cmd(ctx_bad_dig, &make_bind_req());
+    assert!(handle_snapshot(&snap, &f.context, &cmd_bad_escrow, 1)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("differs from registered immutable policy"));
+
+    // 2. Cached Bind reply epoch fast-path (same epoch avoids re-signing) vs new epoch re-signs.
+    let bind_cmd = command(&f, Operation::Bind, None, &make_bind_req());
+    let bind_r1 = handle_snapshot(&snap, &f.context, &bind_cmd, 1)
+        .await
+        .unwrap();
+    assert_eq!(bind_r1.context.enclave_key_epoch, 1);
+
+    let mut no_key_ctx = f.context.clone();
+    no_key_ctx.private_key.clear();
+    let bind_r1_cached = handle_snapshot(&snap, &no_key_ctx, &bind_cmd, 1)
+        .await
+        .unwrap();
+    assert_eq!(bind_r1_cached.enclave_signature, bind_r1.enclave_signature);
+
+    let bind_r2 = handle_snapshot(&snap, &f.context, &bind_cmd, 2)
+        .await
+        .unwrap();
+    assert_eq!(bind_r2.context.enclave_key_epoch, 2);
+
+    // 3. Per-participant request budget filters by user_id (other user's entries do not block f.user),
+    //    and session byte budget exact boundary + inflight multiplier.
+    let f_budget = fixture(true);
+    let snap_b = EscrowSessionSnapshot::new(&f_budget.completed);
+    let escrow_st = &f_budget
+        .completed
+        .musig_processor()
+        .get_session_metadata_public()
+        .escrow_state;
+    {
+        let mut st = escrow_st.inner.lock().unwrap();
+        let dummy_prep = Arc::new(PreparedAction {
+            binding: Arc::new(Binding {
+                context: f_budget.registration.policy.policy.context.clone(),
+                policy_digest: [0; 32],
+                enclave_id: f_budget.context.enclave_id,
+                participant_policy_digests: BTreeMap::new(),
+                application_state: Payload::default(),
+                keygen_session_id: None,
+            }),
+            action_id: "secret".into(),
+            attempt: ActionAttempt {
+                attempt_id: Uuid::now_v7(),
+                signing_session_id: None,
+            },
+            action: f_budget.registration.policy.policy.grants["secret"]
+                .operation
+                .exact()
+                .unwrap()
+                .clone(),
+            application_state: Payload::default(),
+            output: Payload::default(),
+            predecessor: None,
+            generation: 0,
+        });
+        for _ in 0..escrow::MAX_PREPARATION_REQUESTS_PER_PARTICIPANT {
+            st.requests.insert(
+                (f_budget.maker.clone(), Uuid::now_v7()),
+                (
+                    [0; 32],
+                    CachedRequest::Executed {
+                        prepared: dummy_prep.clone(),
+                    },
+                ),
+            );
+        }
+        // Exact boundary with 0 inflight: cached + (0 + 1) * MAX_CACHED == MAX_REQUEST_CACHE_BYTES.
+        st.cached_response_bytes = MAX_REQUEST_CACHE_BYTES - MAX_CACHED_RESPONSE_BYTES;
+    }
+    let bind_req_b = BindEscrowRequest {
+        schema_version: escrow::SCHEMA_VERSION,
+        policy: f_budget.registration.policy.clone(),
+        application_context: Payload::new(b"approved document".to_vec()).unwrap(),
+        participant_policies: BTreeMap::new(),
+        binding_data: Payload::default(),
+    };
+    let b_ok = command(&f_budget, Operation::Bind, None, &bind_req_b);
+    handle_snapshot(&snap_b, &f_budget.context, &b_ok, 1)
+        .await
+        .unwrap();
+
+    // Exceeding by 2 bytes with 0 inflight -> EscrowPreparationExhausted.
+    escrow_st.inner.lock().unwrap().cached_response_bytes =
+        MAX_REQUEST_CACHE_BYTES - MAX_CACHED_RESPONSE_BYTES + 2;
+    let b_over = command(&f_budget, Operation::Bind, None, &bind_req_b);
+    assert!(matches!(
+        handle_snapshot(&snap_b, &f_budget.context, &b_over, 1).await,
+        Err(EnclaveError::EscrowPreparationExhausted { .. })
+    ));
+
+    // With 1 inflight entry, (1 + 1) * MAX_CACHED_RESPONSE_BYTES exceeds budget.
+    {
+        let mut st = escrow_st.inner.lock().unwrap();
+        st.cached_response_bytes = MAX_REQUEST_CACHE_BYTES - 2 * MAX_CACHED_RESPONSE_BYTES + 2;
+        st.inflight.insert(
+            (f_budget.maker.clone(), "@bind".into()),
+            ([1; 32], Arc::new(tokio::sync::Notify::new())),
+        );
+    }
+    let b_inflight = command(&f_budget, Operation::Bind, None, &bind_req_b);
+    assert!(matches!(
+        handle_snapshot(&snap_b, &f_budget.context, &b_inflight, 1).await,
+        Err(EnclaveError::EscrowPreparationExhausted { .. })
+    ));
+}
+
+#[tokio::test]
+async fn handle_snapshot_prepare_prior_receipts_fresh_attempts_and_execute_idempotency() {
+    // 1. Bound prepare installs required_bindings; duplicate prior receipt rejected;
+    //    non-repeating Sign & non-renewable ReleaseSecret reject prior self-receipts;
+    //    sibling prior receipt succeeds on matching attempt and fails on different attempt;
+    //    non-VerifierAuthorizedAttempts rejects second attempt without prior receipt.
+    let f = fixture(true);
+    let snap = EscrowSessionSnapshot::new(&f.completed);
+    let bound = handle_snapshot(
+        &snap,
+        &f.context,
+        &command(
+            &f,
+            Operation::Bind,
+            None,
+            &BindEscrowRequest {
+                schema_version: escrow::SCHEMA_VERSION,
+                policy: f.registration.policy.clone(),
+                application_context: Payload::new(b"approved document".to_vec()).unwrap(),
+                participant_policies: BTreeMap::new(),
+                binding_data: Payload::default(),
+            },
+        ),
+        1,
+    )
+    .await
+    .unwrap();
+    let sign_act = f.registration.policy.policy.grants["sign"]
+        .operation
+        .exact()
+        .unwrap()
+        .clone();
+    let sec_act = f.registration.policy.policy.grants["secret"]
+        .operation
+        .exact()
+        .unwrap()
+        .clone();
+    let key_act = f.registration.policy.policy.grants["key"]
+        .operation
+        .exact()
+        .unwrap()
+        .clone();
+
+    let sec_att = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: None,
+    };
+    let prep_sec_cmd = command(
+        &f,
+        Operation::Prepare,
+        Some(("secret", &sec_att)),
+        &PrepareEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            binding_receipt: bound.sealed_state.clone(),
+            action_id: "secret".into(),
+            attempt: sec_att.clone(),
+            action: Some(sec_act.clone()),
+            action_parameters: Payload::default(),
+            prior_preparation_receipts: vec![],
+        },
+    );
+    let prep_sec = handle_snapshot(&snap, &f.context, &prep_sec_cmd, 1)
+        .await
+        .unwrap();
+    // Bound prepare installed required_bindings (kills !grant.unbound mutation).
+    assert!(f
+        .completed
+        .musig_processor()
+        .get_session_metadata_public()
+        .escrow_state
+        .inner
+        .lock()
+        .unwrap()
+        .required_bindings
+        .contains_key(&f.user));
+
+    // Duplicate prior receipt for same permission rejected (line 1600).
+    let dup_prior_cmd = command(
+        &f,
+        Operation::Prepare,
+        Some(("key", &sec_att)),
+        &PrepareEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            binding_receipt: bound.sealed_state.clone(),
+            action_id: "key".into(),
+            attempt: sec_att.clone(),
+            action: Some(key_act.clone()),
+            action_parameters: Payload::default(),
+            prior_preparation_receipts: vec![
+                prep_sec.sealed_state.clone(),
+                prep_sec.sealed_state.clone(),
+            ],
+        },
+    );
+    assert!(handle_snapshot(&snap, &f.context, &dup_prior_cmd, 1)
+        .await
+        .is_err());
+
+    // Sibling prior receipt with different attempt rejected (line 1629), same attempt succeeds.
+    let other_att = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: None,
+    };
+    let sibling_bad = command(
+        &f,
+        Operation::Prepare,
+        Some(("key", &other_att)),
+        &PrepareEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            binding_receipt: bound.sealed_state.clone(),
+            action_id: "key".into(),
+            attempt: other_att.clone(),
+            action: Some(key_act.clone()),
+            action_parameters: Payload::default(),
+            prior_preparation_receipts: vec![prep_sec.sealed_state.clone()],
+        },
+    );
+    assert!(handle_snapshot(&snap, &f.context, &sibling_bad, 1)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Sibling preparation"));
+
+    let sibling_ok = command(
+        &f,
+        Operation::Prepare,
+        Some(("key", &sec_att)),
+        &PrepareEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            binding_receipt: bound.sealed_state.clone(),
+            action_id: "key".into(),
+            attempt: sec_att.clone(),
+            action: Some(key_act),
+            action_parameters: Payload::default(),
+            prior_preparation_receipts: vec![prep_sec.sealed_state.clone()],
+        },
+    );
+    handle_snapshot(&snap, &f.context, &sibling_ok, 1)
+        .await
+        .unwrap();
+
+    // Non-renewable ReleaseSecret rejects renewal with prior receipt (line 1622) and rejects
+    // fresh attempt without prior receipt (line 1655).
+    let bad_sec_renew = command(
+        &f,
+        Operation::Prepare,
+        Some(("secret", &other_att)),
+        &PrepareEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            binding_receipt: bound.sealed_state.clone(),
+            action_id: "secret".into(),
+            attempt: other_att.clone(),
+            action: Some(sec_act.clone()),
+            action_parameters: Payload::default(),
+            prior_preparation_receipts: vec![prep_sec.sealed_state.clone()],
+        },
+    );
+    assert!(handle_snapshot(&snap, &f.context, &bad_sec_renew, 1)
+        .await
+        .is_err());
+
+    let bad_sec_fresh = command(
+        &f,
+        Operation::Prepare,
+        Some(("secret", &other_att)),
+        &PrepareEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            binding_receipt: bound.sealed_state.clone(),
+            action_id: "secret".into(),
+            attempt: other_att.clone(),
+            action: Some(sec_act),
+            action_parameters: Payload::default(),
+            prior_preparation_receipts: vec![],
+        },
+    );
+    assert!(handle_snapshot(&snap, &f.context, &bad_sec_fresh, 1)
+        .await
+        .is_err());
+
+    // Non-repeating Sign rejects renewal with prior receipt (line 1617).
+    let sign_att1 = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: Some(f.signing.signing_session_id.clone()),
+    };
+    let sign_att2 = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: Some(SessionId::new_v7()),
+    };
+    let prep_sign1 = handle_snapshot(
+        &snap,
+        &f.context,
+        &command(
+            &f,
+            Operation::Prepare,
+            Some(("sign", &sign_att1)),
+            &PrepareEscrowRequest {
+                schema_version: escrow::SCHEMA_VERSION,
+                binding_receipt: bound.sealed_state.clone(),
+                action_id: "sign".into(),
+                attempt: sign_att1.clone(),
+                action: Some(sign_act.clone()),
+                action_parameters: Payload::default(),
+                prior_preparation_receipts: vec![],
+            },
+        ),
+        1,
+    )
+    .await
+    .unwrap();
+    let bad_sign_retry = command(
+        &f,
+        Operation::Prepare,
+        Some(("sign", &sign_att2)),
+        &PrepareEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            binding_receipt: bound.sealed_state,
+            action_id: "sign".into(),
+            attempt: sign_att2.clone(),
+            action: Some(sign_act),
+            action_parameters: Payload::default(),
+            prior_preparation_receipts: vec![prep_sign1.sealed_state],
+        },
+    );
+    assert!(handle_snapshot(&snap, &f.context, &bad_sign_retry, 1)
+        .await
+        .is_err());
+
+    // Execute secret, verify recovery with non-None matching proof (line 1769) and idempotent
+    // re-execution from Prepared receipt returns exact identical ECIES output (line 1804).
+    let exec_sec_1 = handle_snapshot(
+        &snap,
+        &f.context,
+        &execute_command(
+            &f,
+            "secret",
+            &sec_att,
+            prep_sec.sealed_state.clone(),
+            proof(),
+        ),
+        1,
+    )
+    .await
+    .unwrap();
+    let exec_sec_recovered = handle_snapshot(
+        &snap,
+        &f.context,
+        &execute_command(
+            &f,
+            "secret",
+            &sec_att,
+            exec_sec_1.sealed_state.clone(),
+            proof(),
+        ),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exec_sec_recovered.output, exec_sec_1.output);
+
+    let exec_sec_replay = handle_snapshot(
+        &snap,
+        &f.context,
+        &execute_command(&f, "secret", &sec_att, prep_sec.sealed_state, proof()),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exec_sec_replay.output, exec_sec_1.output);
+
+    // 2. Renewable ReleaseSecret: renewing with SAME attempt_id rejected (line 1624);
+    //    gen 1 execution with mismatched old.execution_digest hits line 1801 (kills line 1792, 1795).
+    let f_ren = fixture_with_preparation(true, false, false, true);
+    let snap_ren = EscrowSessionSnapshot::new(&f_ren.completed);
+    let bound_ren = handle_snapshot(
+        &snap_ren,
+        &f_ren.context,
+        &command(
+            &f_ren,
+            Operation::Bind,
+            None,
+            &BindEscrowRequest {
+                schema_version: escrow::SCHEMA_VERSION,
+                policy: f_ren.registration.policy.clone(),
+                application_context: Payload::new(b"approved document".to_vec()).unwrap(),
+                participant_policies: BTreeMap::new(),
+                binding_data: Payload::default(),
+            },
+        ),
+        1,
+    )
+    .await
+    .unwrap();
+    let ren_act = f_ren.registration.policy.policy.grants["secret"]
+        .operation
+        .exact()
+        .unwrap()
+        .clone();
+    let r_att0 = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: None,
+    };
+    let r_prep0 = handle_snapshot(
+        &snap_ren,
+        &f_ren.context,
+        &command(
+            &f_ren,
+            Operation::Prepare,
+            Some(("secret", &r_att0)),
+            &PrepareEscrowRequest {
+                schema_version: escrow::SCHEMA_VERSION,
+                binding_receipt: bound_ren.sealed_state.clone(),
+                action_id: "secret".into(),
+                attempt: r_att0.clone(),
+                action: Some(ren_act.clone()),
+                action_parameters: Payload::default(),
+                prior_preparation_receipts: vec![],
+            },
+        ),
+        1,
+    )
+    .await
+    .unwrap();
+    let same_att_renew = command(
+        &f_ren,
+        Operation::Prepare,
+        Some(("secret", &r_att0)),
+        &PrepareEscrowRequest {
+            schema_version: escrow::SCHEMA_VERSION,
+            binding_receipt: bound_ren.sealed_state.clone(),
+            action_id: "secret".into(),
+            attempt: r_att0.clone(),
+            action: Some(ren_act.clone()),
+            action_parameters: Payload::default(),
+            prior_preparation_receipts: vec![r_prep0.sealed_state.clone()],
+        },
+    );
+    assert!(
+        handle_snapshot(&snap_ren, &f_ren.context, &same_att_renew, 1)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Renewal requires participant consent")
+    );
+
+    let r_att1 = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: None,
+    };
+    let r_prep1 = handle_snapshot(
+        &snap_ren,
+        &f_ren.context,
+        &command(
+            &f_ren,
+            Operation::Prepare,
+            Some(("secret", &r_att1)),
+            &PrepareEscrowRequest {
+                schema_version: escrow::SCHEMA_VERSION,
+                binding_receipt: bound_ren.sealed_state,
+                action_id: "secret".into(),
+                attempt: r_att1.clone(),
+                action: Some(ren_act),
+                action_parameters: Payload::default(),
+                prior_preparation_receipts: vec![r_prep0.sealed_state],
+            },
+        ),
+        1,
+    )
+    .await
+    .unwrap();
+    let SealedState::Prepared {
+        prepared: ren_p1_val,
+    } = unseal(&f_ren.context, &r_prep1.sealed_state).unwrap()
+    else {
+        panic!()
+    };
+    f_ren
+        .completed
+        .musig_processor()
+        .get_session_metadata_public()
+        .escrow_state
+        .inner
+        .lock()
+        .unwrap()
+        .executions
+        .insert(
+            (f_ren.user.clone(), "secret".into()),
+            Arc::new(ExecutedAction {
+                prepared: ren_p1_val,
+                execution_digest: [0xee; 32],
+                original_request_id: Uuid::now_v7(),
+                original_request_digest: [0xdd; 32],
+                output: ExecutionOutput::SigningPermit {
+                    signing_session_id: SessionId::new_v7(),
+                    scope_digest: [0; 32],
+                },
+            }),
+        );
+    let err_ren_dig = handle_snapshot(
+        &snap_ren,
+        &f_ren.context,
+        &execute_command(&f_ren, "secret", &r_att1, r_prep1.sealed_state, proof()),
+        1,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_ren_dig.contains("Permission already executed under another attempt or proof"),
+        "{err_ren_dig}"
+    );
+
+    // 3. Verifier-backed Sign repetition (RepeatIdenticalSigningScope) + BIP340
+    //    VerifierAuthorizedAttempts: kills lines 1618, 1656, 1796, 1797, 1804 (&&->||), 1848.
+    struct LocalVerifier {
+        sign_action: Action,
+        bip340_key: PublicKeyBytes,
+    }
+    impl crate::escrow_verifier::EscrowVerifier for LocalVerifier {
+        fn descriptor(&self) -> crate::escrow_verifier::VerifierDescriptor {
+            crate::escrow_verifier::VerifierDescriptor {
+                id: "document-approval".into(),
+                version: 1,
+            }
+        }
+        fn validate_registration(
+            &self,
+            _context: RegistrationView<'_>,
+        ) -> Result<(), crate::escrow_verifier::VerificationError> {
+            Ok(())
+        }
+        fn bind(
+            &self,
+            _context: BindView<'_>,
+            _binding_data: &Payload,
+        ) -> Result<Payload, crate::escrow_verifier::VerificationError> {
+            Ok(Payload::default())
+        }
+        fn prepare<'a>(
+            &'a self,
+            context: PreparationView<'a>,
+            _action_parameters: &'a Payload,
+        ) -> crate::escrow_verifier::VerificationFuture<'a, VerifierPreparedAction> {
+            let action = if context.permission_id == "bip" {
+                Action::SignBip340 {
+                    scope: escrow::Bip340Scope {
+                        public_key: self.bip340_key.clone(),
+                        items: vec![Bip340Item {
+                            item_id: Uuid::now_v7(),
+                            digest: [7; 32],
+                        }],
+                    },
+                }
+            } else {
+                self.sign_action.clone()
+            };
+            Box::pin(async move {
+                Ok(VerifierPreparedAction {
+                    action,
+                    application_state: Payload::default(),
+                    output: Payload::default(),
+                })
+            })
+        }
+        fn verify_execution<'a>(
+            &'a self,
+            _context: ExecutionView<'a>,
+            _prepared: &'a VerifierPreparedAction,
+            _evidence: &'a Payload,
+        ) -> crate::escrow_verifier::VerificationFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let bip_grant = ActionGrant {
+        preparation: PreparationPolicy::Single,
+        repetition: Repetition::VerifierAuthorizedAttempts,
+        unbound: false,
+        condition: Condition::VerifierRule {
+            rule: "document_approved".into(),
+        },
+        operation: escrow::Permission::SignBip340,
+    };
+    let mut f_v = fixture_with_grants(false, true, true, false, vec![("bip", bip_grant)]);
+    let sign_scope_v = signing_scope(
+        f_v.completed
+            .musig_processor()
+            .get_session_metadata_public(),
+        f_v.completed.session_secret(),
+        &f_v.signing,
+        &f_v.user,
+    )
+    .unwrap();
+    f_v.context.escrow_verifiers = Arc::new(
+        crate::escrow_verifier::VerifierRegistry::new(vec![Arc::new(LocalVerifier {
+            sign_action: Action::Sign {
+                scope: sign_scope_v,
+            },
+            bip340_key: f_v
+                .registration
+                .policy
+                .policy
+                .participant_public_key
+                .clone(),
+        })])
+        .unwrap(),
+    );
+    let snap_v = EscrowSessionSnapshot::new(&f_v.completed);
+    let bound_v = handle_snapshot(
+        &snap_v,
+        &f_v.context,
+        &command(
+            &f_v,
+            Operation::Bind,
+            None,
+            &BindEscrowRequest {
+                schema_version: escrow::SCHEMA_VERSION,
+                policy: f_v.registration.policy.clone(),
+                application_context: Payload::new(b"approved document".to_vec()).unwrap(),
+                participant_policies: BTreeMap::from([(
+                    f_v.user.clone(),
+                    f_v.registration.policy.clone(),
+                )]),
+                binding_data: Payload::default(),
+            },
+        ),
+        1,
+    )
+    .await
+    .unwrap();
+
+    // 3a. VerifierAuthorizedAttempts rejects re-preparing the SAME attempt_id (kills line 1656).
+    let bip_att = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: None,
+    };
+    handle_snapshot(
+        &snap_v,
+        &f_v.context,
+        &command(
+            &f_v,
+            Operation::Prepare,
+            Some(("bip", &bip_att)),
+            &PrepareEscrowRequest {
+                schema_version: escrow::SCHEMA_VERSION,
+                binding_receipt: bound_v.sealed_state.clone(),
+                action_id: "bip".into(),
+                attempt: bip_att.clone(),
+                action: None,
+                action_parameters: Payload::default(),
+                prior_preparation_receipts: vec![],
+            },
+        ),
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(handle_snapshot(
+        &snap_v,
+        &f_v.context,
+        &command(
+            &f_v,
+            Operation::Prepare,
+            Some(("bip", &bip_att)),
+            &PrepareEscrowRequest {
+                schema_version: escrow::SCHEMA_VERSION,
+                binding_receipt: bound_v.sealed_state.clone(),
+                action_id: "bip".into(),
+                attempt: bip_att.clone(),
+                action: None,
+                action_parameters: Payload::default(),
+                prior_preparation_receipts: vec![],
+            },
+        ),
+        1,
+    )
+    .await
+    .is_err());
+
+    // 3b. RepeatIdenticalSigningScope rejects same signing_session_id (line 1618).
+    let vs1 = f_v.signing.signing_session_id.clone();
+    let vs2 = SessionId::new_v7();
+    let v_att0 = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: Some(vs1.clone()),
+    };
+    let v_prep0 = handle_snapshot(
+        &snap_v,
+        &f_v.context,
+        &command(
+            &f_v,
+            Operation::Prepare,
+            Some(("sign", &v_att0)),
+            &PrepareEscrowRequest {
+                schema_version: escrow::SCHEMA_VERSION,
+                binding_receipt: bound_v.sealed_state.clone(),
+                action_id: "sign".into(),
+                attempt: v_att0.clone(),
+                action: None,
+                action_parameters: Payload::default(),
+                prior_preparation_receipts: vec![],
+            },
+        ),
+        1,
+    )
+    .await
+    .unwrap();
+
+    let v_att_same_sid = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: Some(vs1.clone()),
+    };
+    assert!(handle_snapshot(
+        &snap_v,
+        &f_v.context,
+        &command(
+            &f_v,
+            Operation::Prepare,
+            Some(("sign", &v_att_same_sid)),
+            &PrepareEscrowRequest {
+                schema_version: escrow::SCHEMA_VERSION,
+                binding_receipt: bound_v.sealed_state.clone(),
+                action_id: "sign".into(),
+                attempt: v_att_same_sid.clone(),
+                action: None,
+                action_parameters: Payload::default(),
+                prior_preparation_receipts: vec![v_prep0.sealed_state.clone()],
+            },
+        ),
+        1,
+    )
+    .await
+    .is_err());
+
+    // Valid gen 1 Sign preparation targeting vs2.
+    let v_att1 = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: Some(vs2.clone()),
+    };
+    let v_prep1 = handle_snapshot(
+        &snap_v,
+        &f_v.context,
+        &command(
+            &f_v,
+            Operation::Prepare,
+            Some(("sign", &v_att1)),
+            &PrepareEscrowRequest {
+                schema_version: escrow::SCHEMA_VERSION,
+                binding_receipt: bound_v.sealed_state,
+                action_id: "sign".into(),
+                attempt: v_att1.clone(),
+                action: None,
+                action_parameters: Payload::default(),
+                prior_preparation_receipts: vec![v_prep0.sealed_state.clone()],
+            },
+        ),
+        1,
+    )
+    .await
+    .unwrap();
+    let SealedState::Prepared { prepared: vp0 } =
+        unseal(&f_v.context, &v_prep0.sealed_state).unwrap()
+    else {
+        panic!()
+    };
+    let SealedState::Prepared { prepared: vp1 } =
+        unseal(&f_v.context, &v_prep1.sealed_state).unwrap()
+    else {
+        panic!()
+    };
+    let ev_proof = || ConditionProof::VerifierEvidence {
+        evidence: Payload::default(),
+    };
+    let vp1_digest =
+        authorization_digest("escrow-verified-execution-v2", &(&*vp1, &ev_proof())).unwrap();
+
+    // 3c. Seed executions with vp1 + mismatched execution_digest -> must hit line 1801
+    //     (kills lines 1796, 1797).
+    let v_escrow_st = &f_v
+        .completed
+        .musig_processor()
+        .get_session_metadata_public()
+        .escrow_state;
+    v_escrow_st.inner.lock().unwrap().executions.insert(
+        (f_v.user.clone(), "sign".into()),
+        Arc::new(ExecutedAction {
+            prepared: vp1,
+            execution_digest: [0xee; 32],
+            original_request_id: Uuid::now_v7(),
+            original_request_digest: [0xdd; 32],
+            output: ExecutionOutput::SigningPermit {
+                signing_session_id: vs2.clone(),
+                scope_digest: [0; 32],
+            },
+        }),
+    );
+    let err_sig_dig = handle_snapshot(
+        &snap_v,
+        &f_v.context,
+        &execute_command(
+            &f_v,
+            "sign",
+            &v_att1,
+            v_prep1.sealed_state.clone(),
+            ev_proof(),
+        ),
+        1,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_sig_dig.contains("Permission already executed under another attempt or proof"),
+        "{err_sig_dig}"
+    );
+
+    // 3d. Seed executions with vp0 (vs1) carrying vp1's execution_digest + execution_receipt:
+    //     executing vp1 (vs2) must NOT return vp0's cached ExecutionOutput(vs1)
+    //     (kills lines 1804 &&->|| and 1848 &&->||).
+    {
+        let mut st = v_escrow_st.inner.lock().unwrap();
+        st.executions.insert(
+            (f_v.user.clone(), "sign".into()),
+            Arc::new(ExecutedAction {
+                prepared: vp0,
+                execution_digest: vp1_digest,
+                original_request_id: Uuid::now_v7(),
+                original_request_digest: [0xcc; 32],
+                output: ExecutionOutput::SigningPermit {
+                    signing_session_id: vs1,
+                    scope_digest: [0; 32],
+                },
+            }),
+        );
+        st.execution_receipts.insert(
+            (f_v.user.clone(), "sign".into()),
+            Arc::new(Payload::new(vec![0xaa]).unwrap()),
+        );
+    }
+    let exec_v1 = handle_snapshot(
+        &snap_v,
+        &f_v.context,
+        &execute_command(&f_v, "sign", &v_att1, v_prep1.sealed_state, ev_proof()),
+        1,
+    )
+    .await
+    .unwrap();
+    let out_v1: ExecutionOutput = exec_v1.output.decode().unwrap();
+    match out_v1 {
+        ExecutionOutput::SigningPermit {
+            signing_session_id, ..
+        } => assert_eq!(signing_session_id, vs2),
+        other => panic!("expected SigningPermit for vs2, got {other:?}"),
+    }
+}

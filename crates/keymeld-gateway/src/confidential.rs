@@ -100,6 +100,10 @@ mod tests {
             decode_request(&vec![b'['; MAX_WIRE_BYTES + 1]),
             Err(StatusCode::PAYLOAD_TOO_LARGE)
         );
+        // Exact MAX_WIRE_BYTES must not be rejected as PAYLOAD_TOO_LARGE
+        let mut exact_max = encoded.clone();
+        exact_max.resize(MAX_WIRE_BYTES, b' ');
+        assert_eq!(decode_request(&exact_max).unwrap(), expected);
         assert_eq!(
             decode_request(br#"{"private_invalid":"secret error"}"#),
             Err(StatusCode::BAD_REQUEST)

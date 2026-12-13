@@ -348,3 +348,100 @@ mod split_batch_id_pairs {
         Ok(values)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dlctix::{
+        bitcoin::{Amount, FeeRate},
+        hashlock,
+        secp::{Point, Scalar},
+        EventLockingConditions, MarketMaker, Player,
+    };
+    use secp256k1::{PublicKey, Secp256k1, SecretKey};
+
+    fn make_params(outcome_payouts: BTreeMap<Outcome, BTreeMap<usize, u64>>) -> ContractParameters {
+        let secp = Secp256k1::new();
+        let pubkeys: Vec<[u8; 33]> = (1u8..=4)
+            .map(|n| {
+                let sk = SecretKey::from_byte_array([n; 32]).unwrap();
+                PublicKey::from_secret_key(&secp, &sk).serialize()
+            })
+            .collect();
+
+        ContractParameters {
+            market_maker: MarketMaker {
+                pubkey: Point::from_slice(&pubkeys[0]).unwrap(),
+            },
+            players: pubkeys[1..]
+                .iter()
+                .enumerate()
+                .map(|(index, pk)| Player {
+                    pubkey: Point::from_slice(pk).unwrap(),
+                    ticket_hash: hashlock::sha256(&[10 + index as u8; 32]),
+                    payout_hash: hashlock::sha256(&[20 + index as u8; 32]),
+                })
+                .collect(),
+            event: EventLockingConditions {
+                locking_points: [30u8]
+                    .map(|n| {
+                        Scalar::from_slice(&[n; 32])
+                            .unwrap()
+                            .base_point_mul()
+                            .into()
+                    })
+                    .to_vec(),
+                expiry: None,
+            },
+            outcome_payouts,
+            fee_rate: FeeRate::from_sat_per_vb_u32(1),
+            funding_value: Amount::from_sat(100_000),
+            relative_locktime_block_delta: 1,
+            anchor: None,
+            outcome_bound_splits: false,
+        }
+    }
+
+    #[test]
+    fn subset_builder_excludes_zero_weights_and_includes_positive_weights() {
+        let params = make_params(BTreeMap::from([(
+            Outcome::Attestation(0),
+            BTreeMap::from([(0, 3), (1, 0), (2, 1)]),
+        )]));
+        let mm = UserId::new_v7();
+        let p0 = UserId::new_v7();
+        let p1 = UserId::new_v7();
+        let p2 = UserId::new_v7();
+
+        let subsets = DlcSubsetBuilder::new(
+            &params,
+            mm.clone(),
+            vec![p0.clone(), p1.clone(), p2.clone()],
+        )
+        .build()
+        .unwrap();
+        assert_eq!(subsets.definitions.len(), 1);
+        let participants = &subsets.definitions[0].participants;
+        assert_eq!(participants.len(), 3);
+        assert!(participants.contains(&mm));
+        assert!(participants.contains(&p0));
+        assert!(!participants.contains(&p1));
+        assert!(participants.contains(&p2));
+    }
+
+    #[test]
+    fn subset_builder_rejects_player_index_equal_to_len() {
+        let params = make_params(BTreeMap::from([(
+            Outcome::Attestation(0),
+            BTreeMap::from([(1, 5)]),
+        )]));
+        let mm = UserId::new_v7();
+        let p0 = UserId::new_v7();
+
+        let err = DlcSubsetBuilder::new(&params, mm, vec![p0])
+            .build()
+            .err()
+            .expect("player_idx == player_ids.len() must fail");
+        assert!(matches!(err, SdkError::InvalidInput(_)));
+    }
+}

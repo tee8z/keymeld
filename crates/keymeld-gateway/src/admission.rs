@@ -253,6 +253,116 @@ mod tests {
         assert_eq!(limiter.buckets.lock().unwrap().clients.len(), 1);
     }
 
+    #[test]
+    fn bucket_refill_divides_deficit_by_rate_and_cleanup_retains_partially_refilled_clients() {
+        let limiter = AdmissionLimiter::new(&RateLimitConfig {
+            per_ip_burst: 2,
+            per_ip_requests_per_second: 1,
+            global_burst: 10,
+            global_requests_per_second: 10,
+            max_tracked_ips: 8,
+            ..Default::default()
+        })
+        .unwrap();
+        let t0 = Instant::now();
+        let mut bucket = Bucket {
+            tokens: 0.0,
+            updated: t0,
+        };
+        // (1.0 - 0.0) / 2.0 = 0.5s (multiplication would produce 2.0s)
+        assert_eq!(bucket.refill(2, 2, t0), Duration::from_millis(500));
+
+        let ip1: IpAddr = "192.0.2.10".parse().unwrap();
+        let ip2: IpAddr = "192.0.2.11".parse().unwrap();
+
+        assert!(limiter.admit(ip1, t0).is_ok());
+        assert!(limiter.admit(ip1, t0).is_ok());
+        assert_eq!(
+            limiter.buckets.lock().unwrap().next_cleanup,
+            t0 + Duration::from_secs(1)
+        );
+
+        // At t0 + 1.1s, cleanup runs: ip1 has 1.1 tokens (< burst 2.0) and MUST be retained.
+        let t1 = t0 + Duration::from_millis(1100);
+        assert!(limiter.admit(ip2, t1).is_ok());
+        assert!(limiter.buckets.lock().unwrap().clients.contains_key(&ip1));
+        assert!(limiter.admit(ip1, t1).is_ok());
+        assert!(limiter.admit(ip1, t1).is_err());
+    }
+
+    #[tokio::test]
+    async fn limit_admission_retry_after_rounds_up_fractional_seconds_and_preserves_exact_seconds()
+    {
+        use axum::{middleware, routing::post, Router};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn post_and_read_retry_after(limiter: Arc<AdmissionLimiter>) -> String {
+            let app = Router::new()
+                .route("/test", post(|| async { StatusCode::OK }))
+                .route_layer(middleware::from_fn_with_state(limiter, limit_admission));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await;
+            });
+
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"POST /test HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).await.unwrap();
+            handle.abort();
+
+            assert!(
+                buf.starts_with("HTTP/1.1 429 "),
+                "unexpected response: {buf}"
+            );
+            buf.lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("retry-after")
+                        .then(|| value.trim().to_string())
+                })
+                .expect("missing retry-after header")
+        }
+
+        // Case 1: wait has as_secs() == 1 and subsec_nanos() > 0 (~1.5s) -> Retry-After must be "2"
+        let limiter_frac = AdmissionLimiter::new(&RateLimitConfig {
+            global_burst: 1,
+            global_requests_per_second: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        {
+            let mut buckets = limiter_frac.buckets.lock().unwrap();
+            buckets.global.tokens = -0.5;
+            buckets.global.updated = Instant::now();
+        }
+        assert_eq!(post_and_read_retry_after(limiter_frac).await, "2");
+
+        // Case 2: wait is exact Duration::from_secs(1) (subsec_nanos == 0) via max_tracked_ips -> Retry-After must be "1"
+        let limiter_exact = AdmissionLimiter::new(&RateLimitConfig {
+            per_ip_burst: 1,
+            per_ip_requests_per_second: 1,
+            global_burst: 10,
+            global_requests_per_second: 10,
+            max_tracked_ips: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        limiter_exact
+            .admit("198.51.100.1".parse().unwrap(), Instant::now())
+            .unwrap();
+        assert_eq!(post_and_read_retry_after(limiter_exact).await, "1");
+    }
+
     mod proptests {
         use super::*;
         use proptest::prelude::*;

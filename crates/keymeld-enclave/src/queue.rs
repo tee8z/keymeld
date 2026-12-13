@@ -543,4 +543,123 @@ mod tests {
         assert_eq!(queue.active_task_count(), 0);
         assert!(!queue.has_active_task(&session_id));
     }
+
+    #[tokio::test]
+    async fn test_get_or_create_cleanup_and_drop_abort() {
+        init_test();
+        let sessions = Arc::new(DashMap::new());
+        let session_id = SessionId::new_v7();
+        let enclave_context = Arc::new(std::sync::RwLock::new(EnclaveSharedContext::new(
+            EnclaveId::new(1),
+            vec![1, 2, 3],
+            vec![4, 5, 6],
+            None,
+            keymeld_core::managed_socket::config::TimeoutConfig::default(),
+        )));
+        sessions.insert(
+            session_id.clone(),
+            ContextAwareSession::new(
+                OperatorStatus::Keygen(KeygenStatus::Initialized(KeygenInitialized::new(
+                    session_id.clone(),
+                ))),
+                SessionContext::new_keygen(session_id.clone()),
+                enclave_context,
+            ),
+        );
+
+        let queue = Queue::new(sessions);
+
+        // Insert a finished handle with a closed channel; get_or_create_session_task must
+        // replace it with a fresh live task, then reuse that live task on the second call.
+        let (dead_tx, dead_rx) = mpsc::unbounded_channel();
+        drop(dead_rx);
+        let finished_handle = tokio::spawn(async {});
+        while !finished_handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        queue.session_tasks.write().unwrap().insert(
+            session_id.clone(),
+            Handle {
+                command_tx: dead_tx,
+                task_handle: finished_handle,
+            },
+        );
+        let tx1 = queue
+            .get_or_create_session_task(session_id.clone())
+            .await
+            .unwrap();
+        assert!(!tx1.is_closed());
+        let tx2 = queue
+            .get_or_create_session_task(session_id.clone())
+            .await
+            .unwrap();
+        assert!(tx1.same_channel(&tx2));
+
+        // cleanup_finished_tasks removes finished entries and retains running ones.
+        let done_id = SessionId::new_v7();
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+        let done_handle = tokio::spawn(async {});
+        while !done_handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        queue.session_tasks.write().unwrap().insert(
+            done_id.clone(),
+            Handle {
+                command_tx: done_tx,
+                task_handle: done_handle,
+            },
+        );
+        assert_eq!(queue.active_task_count(), 2);
+        queue.cleanup_finished_tasks();
+        assert_eq!(queue.active_task_count(), 1);
+        assert!(queue.has_active_task(&session_id));
+        assert!(!queue.has_active_task(&done_id));
+
+        // Drop must abort remaining tasks.
+        let (abort_tx, abort_rx) = oneshot::channel::<()>();
+        let pending_id = SessionId::new_v7();
+        let (p_tx, _p_rx) = mpsc::unbounded_channel();
+        let pending_handle = tokio::spawn(async move {
+            let _guard = abort_tx;
+            std::future::pending::<()>().await;
+        });
+        queue.session_tasks.write().unwrap().insert(
+            pending_id,
+            Handle {
+                command_tx: p_tx,
+                task_handle: pending_handle,
+            },
+        );
+        drop(queue);
+        let aborted = tokio::time::timeout(Duration::from_secs(1), abort_rx)
+            .await
+            .expect("dropping Queue must abort pending session tasks");
+        assert!(aborted.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_clears_tasks_and_waits_only_when_non_empty() {
+        let sessions = Arc::new(DashMap::new());
+        let queue = Queue::new(sessions);
+
+        let t0 = tokio::time::Instant::now();
+        queue.shutdown().await;
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert_eq!(queue.active_task_count(), 0);
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(std::future::pending::<()>());
+        queue.session_tasks.write().unwrap().insert(
+            SessionId::new_v7(),
+            Handle {
+                command_tx: tx,
+                task_handle: handle,
+            },
+        );
+        assert_eq!(queue.active_task_count(), 1);
+        let t1 = tokio::time::Instant::now();
+        queue.shutdown().await;
+        assert!(t1.elapsed() >= Duration::from_secs(1));
+        assert_eq!(queue.active_task_count(), 0);
+    }
 }

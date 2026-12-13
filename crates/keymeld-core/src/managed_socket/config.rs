@@ -200,6 +200,10 @@ mod tests {
         assert_eq!(config.pool_acquire_timeout_secs, 30);
         assert_eq!(config.connection_retry_delay_ms, 100);
         assert_eq!(config.max_message_size_bytes, MIN_MESSAGE_SIZE_BYTES);
+        assert_eq!(
+            MIN_MESSAGE_SIZE_BYTES,
+            crate::confidential::MAX_WIRE_BYTES + 1_048_576
+        );
         // A full confidential envelope travels as one frame.
         assert!(crate::confidential::MAX_WIRE_BYTES < config.max_message_size_bytes);
         assert_eq!(config.max_channel_size, 1000);
@@ -281,5 +285,41 @@ mod tests {
 
         let high_attempt_delay = config.delay_for_attempt(10);
         assert_eq!(high_attempt_delay, Duration::from_millis(5000));
+        assert_eq!(config.max_delay(), Duration::from_millis(5000));
+    }
+
+    #[test]
+    fn test_retry_config_validation() {
+        let equal_delays = RetryConfig {
+            initial_delay_ms: 500,
+            max_delay_ms: 500,
+            ..Default::default()
+        };
+        assert!(equal_delays.validate().is_ok());
+
+        let max_below_initial = RetryConfig {
+            initial_delay_ms: 500,
+            max_delay_ms: 499,
+            ..Default::default()
+        };
+        assert!(max_below_initial.validate().is_err());
+
+        let zero_attempts = RetryConfig {
+            max_attempts: 0,
+            ..Default::default()
+        };
+        assert!(zero_attempts.validate().is_err());
+
+        let zero_initial = RetryConfig {
+            initial_delay_ms: 0,
+            ..Default::default()
+        };
+        assert!(zero_initial.validate().is_err());
+
+        let bad_multiplier = RetryConfig {
+            backoff_multiplier: 1.0,
+            ..Default::default()
+        };
+        assert!(bad_multiplier.validate().is_err());
     }
 }

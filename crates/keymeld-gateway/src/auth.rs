@@ -706,4 +706,261 @@ mod tests {
         );
         server.abort();
     }
+
+    async fn build_auth_app_state(db: Database) -> AppState {
+        use crate::{
+            config::GatewayLimits,
+            enclave::{channel::ChannelCredentials, EnclaveConfig, EnclaveManager},
+            metrics::Metrics,
+        };
+        use keymeld_core::managed_socket::{config::TimeoutConfig, transport::SocketConnector};
+
+        let creds = ChannelCredentials::dangerous_trust_unattested_enclaves([42; 32]).unwrap();
+        let manager = EnclaveManager::new_with_credentials(
+            vec![EnclaveConfig {
+                id: 1,
+                cid: 3,
+                port: 9,
+                connector: SocketConnector::tcp("127.0.0.1", 9),
+            }],
+            TimeoutConfig::default(),
+            Arc::new(creds),
+        )
+        .unwrap();
+        AppState {
+            db,
+            enclave_manager: Arc::new(manager),
+            metrics: Arc::new(Metrics),
+            gateway_limits: GatewayLimits::default(),
+            nonce_cache: NonceCache::new(),
+            escrow_capabilities: Default::default(),
+        }
+    }
+
+    async fn send_http_path(
+        address: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        proof: &str,
+    ) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nX-User-Signature: {proof}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        std::str::from_utf8(&response)
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn user_key_auth_single_signing_auth_and_validate_user_key_signature() {
+        use crate::database::{
+            CreatePendingKeyImportParams, CreateSingleSigningParams, StoreUserKeyParams,
+        };
+        use keymeld_core::identifiers::EnclaveId;
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::new(&config(&directory.path().join("extractors.sqlite")))
+            .await
+            .unwrap();
+        db.update_enclave_health(
+            1,
+            true,
+            Some("02".repeat(33)),
+            300,
+            None,
+            Some(1),
+            None,
+            None,
+            Some(0),
+        )
+        .await
+        .unwrap();
+
+        let user_a = UserId::new_v7();
+        let user_b = UserId::new_v7();
+        let stored_key_id = KeyId::new_v7();
+        let pending_key_id = KeyId::new_v7();
+        let signing_session_id = SessionId::new_v7();
+
+        let sk_a = SecretKey::from_byte_array([51; 32]).unwrap();
+        let pk_a = PublicKey::from_secret_key(SECP256K1, &sk_a).serialize();
+        let sk_b = SecretKey::from_byte_array([52; 32]).unwrap();
+        let pk_b = PublicKey::from_secret_key(SECP256K1, &sk_b).serialize();
+
+        let user_key_row_id = db
+            .store_user_key(StoreUserKeyParams {
+                user_id: &user_a,
+                key_id: &stored_key_id,
+                enclave_id: EnclaveId::new(1),
+                enclave_key_epoch: 1,
+                encrypted_private_key: b"enc-a",
+                auth_pubkey: &pk_a,
+                origin_keygen_session_id: None,
+            })
+            .await
+            .unwrap();
+
+        let now = now_timestamp_secs().unwrap();
+        db.create_pending_key_import(CreatePendingKeyImportParams {
+            key_id: &pending_key_id,
+            user_id: &user_a,
+            enclave_id: EnclaveId::new(1),
+            enclave_key_epoch: 1,
+            encrypted_private_key: b"enc-pending",
+            auth_pubkey: &pk_a,
+            expires_at: (now + 600) as i64,
+        })
+        .await
+        .unwrap();
+
+        db.create_single_signing_session(CreateSingleSigningParams {
+            signing_session_id: &signing_session_id,
+            user_key_id: user_key_row_id,
+            encrypted_message: b"msg",
+            encrypted_session_secret: b"sec",
+            signature_type: "schnorr_bip340",
+            approval_signature: &[1; 64],
+            approval_timestamp: now as i64,
+            expires_at: (now + 600) as i64,
+        })
+        .await
+        .unwrap();
+
+        let sign_user = |sk: &SecretKey, scope: &str, user: &UserId, nonce: u8| {
+            RequestAuth::sign(
+                AuthKind::User,
+                scope,
+                &user.as_string(),
+                sk,
+                now,
+                [nonce; 16],
+            )
+            .to_header()
+        };
+
+        // 1. validate_user_key_signature rejects unknown key, rejects bad sig, accepts valid sig once
+        let cache = NonceCache::new();
+        let bad_sig = sign_user(&sk_b, &stored_key_id.as_string(), &user_a, 1);
+        assert!(
+            validate_user_key_signature(&db, &cache, &user_a, &KeyId::new_v7(), &bad_sig)
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_user_key_signature(&db, &cache, &user_a, &stored_key_id, &bad_sig)
+                .await
+                .is_err()
+        );
+        let good_sig = sign_user(&sk_a, &stored_key_id.as_string(), &user_a, 2);
+        validate_user_key_signature(&db, &cache, &user_a, &stored_key_id, &good_sig)
+            .await
+            .unwrap();
+        assert!(
+            validate_user_key_signature(&db, &cache, &user_a, &stored_key_id, &good_sig)
+                .await
+                .is_err()
+        );
+
+        // 2. Mount real axum routes using UserKeyAuth and SingleSigningAuth extractors
+        let state = build_auth_app_state(db).await;
+        let router = axum::Router::new()
+            .route(
+                "/users/{user_id}/keys/{key_id}/status",
+                axum::routing::get(|_auth: UserKeyAuth| async { axum::http::StatusCode::OK })
+                    .post(|_auth: UserKeyAuth| async { axum::http::StatusCode::OK }),
+            )
+            .route(
+                "/users/{user_id}/keys/{key_id}",
+                axum::routing::get(|_auth: UserKeyAuth| async { axum::http::StatusCode::OK }),
+            )
+            .route(
+                "/single/{session_id}/{user_id}",
+                axum::routing::get(|_auth: SingleSigningAuth| async { axum::http::StatusCode::OK }),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        // UserKeyAuth: pending key import is ONLY accessible on GET .../status
+        let status_path = format!("/users/{user_a}/keys/{pending_key_id}/status");
+        let non_status_path = format!("/users/{user_a}/keys/{pending_key_id}");
+
+        assert_eq!(
+            send_http_path(
+                addr,
+                "GET",
+                &status_path,
+                &sign_user(&sk_a, &pending_key_id.as_string(), &user_a, 10)
+            )
+            .await,
+            200
+        );
+        // GET without /status suffix must return 404 (kills && -> ||)
+        assert_eq!(
+            send_http_path(
+                addr,
+                "GET",
+                &non_status_path,
+                &sign_user(&sk_a, &pending_key_id.as_string(), &user_a, 11)
+            )
+            .await,
+            404
+        );
+        // Non-GET with /status suffix must return 404 (kills && -> ||)
+        assert_eq!(
+            send_http_path(
+                addr,
+                "POST",
+                &status_path,
+                &sign_user(&sk_a, &pending_key_id.as_string(), &user_a, 12)
+            )
+            .await,
+            404
+        );
+
+        // SingleSigningAuth: matching owner succeeds (200), mismatched user returns 404 (kills != -> ==)
+        assert_eq!(
+            send_http_path(
+                addr,
+                "GET",
+                &format!("/single/{signing_session_id}/{user_a}"),
+                &sign_user(&sk_a, &stored_key_id.as_string(), &user_a, 20)
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send_http_path(
+                addr,
+                "GET",
+                &format!("/single/{signing_session_id}/{user_b}"),
+                &sign_user(&sk_b, &stored_key_id.as_string(), &user_b, 21)
+            )
+            .await,
+            404
+        );
+
+        // Touch pk_b so it's not unused
+        assert_eq!(pk_b.len(), 33);
+
+        server.abort();
+    }
 }

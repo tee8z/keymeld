@@ -6,7 +6,19 @@ set -euo pipefail
 binary=$1
 shift
 if [[ ${NEXTEST_TEST_PHASE:-} == run ]]; then
-    test=$(printf '%s\t%s' "$NEXTEST_BINARY_ID" "$NEXTEST_TEST_NAME")
+    binary_id=${NEXTEST_BINARY_ID:-$binary}
+    test_name=${NEXTEST_TEST_NAME:-}
+    if [[ -z $test_name ]]; then
+        prev=""
+        for arg in "$@"; do
+            if [[ $prev == --exact ]]; then
+                test_name=$arg
+                break
+            fi
+            prev=$arg
+        done
+    fi
+    test=$(printf '%s\t%s' "$binary_id" "$test_name")
     directory=$MUTANTS_PROFILES/tests/$(printf '%s' "$test" | sha256sum | cut -c1-24)
     mkdir -p "$directory"
     printf '%s\n' "$test" >"$directory/test"

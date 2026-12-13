@@ -204,10 +204,10 @@ def install_binary_shims(metadata, target):
     return instrumented
 
 
-# Binaries that legitimately attribute nothing to mapped sources. resource_probe is a
-# self-contained benchmark harness: it imports no workspace crate, so its tests cover only
-# example-local code. Add a binary here only after verifying it links no workspace code.
-ATTRIBUTION_EXEMPT = set()
+# Binaries that legitimately attribute nothing to mapped sources. `keymeld-examples`'s
+# lib unit test (`harness::rpc_batcher`) exercises only example-local RPC batching code
+# under `examples/` and never executes any crate under `crates/`.
+ATTRIBUTION_EXEMPT = {"keymeld-examples"}
 
 
 def attribution_gaps(tests, executed):
@@ -271,6 +271,12 @@ def export(directory, test_binaries, executables):
     if LLVM_COV is None:
         LLVM_PROFDATA, LLVM_COV = llvm_tool("llvm-profdata"), llvm_tool("llvm-cov")
     binary_id, name = (directory / "test").read_text().rstrip("\n").split("\t", 1)
+    if binary_id not in test_binaries:
+        real = os.path.realpath(binary_id)
+        for candidate_id, candidate_path in test_binaries.items():
+            if candidate_path == binary_id or os.path.realpath(candidate_path) == real:
+                binary_id = candidate_id
+                break
     profiles = sorted(str(path) for path in directory.glob("*.profraw"))
     if not profiles:
         return (binary_id, name), {}

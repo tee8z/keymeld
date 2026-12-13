@@ -855,10 +855,46 @@ impl Default for EnclaveConfig {
 }
 
 #[cfg(test)]
+pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    struct EnvGuard {
+        saved: Vec<(String, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn new(keys: &[&str]) -> Self {
+            let saved = keys
+                .iter()
+                .map(|k| ((*k).to_string(), std::env::var(k).ok()))
+                .collect();
+            Self { saved }
+        }
+
+        fn set(&self, key: &str, value: &str) {
+            std::env::set_var(key, value);
+        }
+
+        fn remove(&self, key: &str) {
+            std::env::remove_var(key);
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_load_toml_config() {
@@ -1036,11 +1072,22 @@ require_tls = false
         assert!(production.validate_channel_attestation(false).is_err());
     }
 
-    #[test]
-    fn test_env_override() {
-        std::env::set_var("KEYMELD_HOST", "192.168.1.100");
-        std::env::set_var("KEYMELD_PORT", "3000");
-        std::env::set_var("KEYMELD_DATABASE_PATH", "/custom/db.sqlite");
+    #[tokio::test]
+    async fn test_env_override() {
+        let _lock = ENV_LOCK.lock().await;
+        let guard = EnvGuard::new(&[
+            "KEYMELD_HOST",
+            "KEYMELD_PORT",
+            "KEYMELD_DATABASE_PATH",
+            "KEYMELD_CORS_ALLOWED_ORIGINS",
+        ]);
+        guard.set("KEYMELD_HOST", "192.168.1.100");
+        guard.set("KEYMELD_PORT", "3000");
+        guard.set("KEYMELD_DATABASE_PATH", "/custom/db.sqlite");
+        guard.set(
+            "KEYMELD_CORS_ALLOWED_ORIGINS",
+            "https://a.example, ,https://b.example,",
+        );
 
         let mut config = Config::default();
         config.override_from_env();
@@ -1048,46 +1095,239 @@ require_tls = false
         assert_eq!(config.server.host, "192.168.1.100");
         assert_eq!(config.server.port, 3000);
         assert_eq!(config.database.path, "/custom/db.sqlite");
-
-        std::env::remove_var("KEYMELD_HOST");
-        std::env::remove_var("KEYMELD_PORT");
-        std::env::remove_var("KEYMELD_DATABASE_PATH");
+        assert_eq!(
+            config.server.cors_allowed_origins,
+            vec!["https://a.example", "https://b.example"]
+        );
     }
 
-    #[test]
-    fn test_dynamic_enclave_cid_override() {
-        // Set environment variables for dynamic CID assignment
-        std::env::set_var("KEYMELD_ENCLAVE_0_CID", "16");
-        std::env::set_var("KEYMELD_ENCLAVE_1_CID", "17");
-        std::env::set_var("KEYMELD_ENCLAVE_2_CID", "18");
-        std::env::set_var("KEYMELD_ENCLAVE_1_PORT", "9000");
+    #[tokio::test]
+    async fn test_dynamic_enclave_cid_override() {
+        let _lock = ENV_LOCK.lock().await;
+        let guard = EnvGuard::new(&[
+            "KEYMELD_ENCLAVE_0_CID",
+            "KEYMELD_ENCLAVE_1_CID",
+            "KEYMELD_ENCLAVE_2_CID",
+            "KEYMELD_ENCLAVE_1_PORT",
+            "KEYMELD_ENCLAVE_0_TRANSPORT",
+            "KEYMELD_ENCLAVE_1_TRANSPORT",
+        ]);
+        guard.set("KEYMELD_ENCLAVE_0_CID", "16");
+        guard.set("KEYMELD_ENCLAVE_1_CID", "17");
+        guard.set("KEYMELD_ENCLAVE_2_CID", "18");
+        guard.set("KEYMELD_ENCLAVE_1_PORT", "9000");
+        guard.set("KEYMELD_ENCLAVE_0_TRANSPORT", "tcp");
+        guard.set("KEYMELD_ENCLAVE_1_TRANSPORT", "vsock");
 
         let mut config = Config::default();
-        // Verify default values first
+        config.enclaves.enclaves[0].transport = TransportMode::Vsock;
+        config.enclaves.enclaves[1].transport = TransportMode::Tcp;
         assert_eq!(config.enclaves.enclaves[0].cid, 3);
         assert_eq!(config.enclaves.enclaves[1].cid, 4);
         assert_eq!(config.enclaves.enclaves[2].cid, 5);
         assert_eq!(config.enclaves.enclaves[1].port, 8000);
 
-        // Apply environment overrides
         config.override_from_env();
 
-        // Verify CIDs were overridden
         assert_eq!(config.enclaves.enclaves[0].cid, 16);
         assert_eq!(config.enclaves.enclaves[1].cid, 17);
         assert_eq!(config.enclaves.enclaves[2].cid, 18);
-
-        // Verify port was overridden for enclave 1
         assert_eq!(config.enclaves.enclaves[1].port, 9000);
-
-        // Verify other ports unchanged
         assert_eq!(config.enclaves.enclaves[0].port, 8000);
         assert_eq!(config.enclaves.enclaves[2].port, 8000);
+        assert_eq!(config.enclaves.enclaves[0].transport, TransportMode::Tcp);
+        assert_eq!(config.enclaves.enclaves[1].transport, TransportMode::Vsock);
+    }
 
-        // Cleanup
-        std::env::remove_var("KEYMELD_ENCLAVE_0_CID");
-        std::env::remove_var("KEYMELD_ENCLAVE_1_CID");
-        std::env::remove_var("KEYMELD_ENCLAVE_2_CID");
-        std::env::remove_var("KEYMELD_ENCLAVE_1_PORT");
+    #[tokio::test]
+    async fn environment_from_env_and_load_with_env_override() {
+        let _lock = ENV_LOCK.lock().await;
+        let guard = EnvGuard::new(&["KEYMELD_ENVIRONMENT", "KEYMELD_HOST", "KEYMELD_PORT"]);
+
+        guard.set("KEYMELD_ENVIRONMENT", "production");
+        assert_eq!(Environment::from_env(), Environment::Production);
+        guard.set("KEYMELD_ENVIRONMENT", "PROD");
+        assert_eq!(Environment::from_env(), Environment::Production);
+        guard.set("KEYMELD_ENVIRONMENT", "development");
+        assert_eq!(Environment::from_env(), Environment::Development);
+        guard.remove("KEYMELD_ENVIRONMENT");
+        assert_eq!(Environment::from_env(), Environment::Development);
+
+        // Config::load handles both .yaml and .yml extensions
+        let dir = tempfile::tempdir().unwrap();
+        let mut custom = Config::default();
+        custom.server.port = 9123;
+        let yaml_str = serde_yaml::to_string(&custom).unwrap();
+        let yaml_path = dir.path().join("cfg.yaml");
+        let yml_path = dir.path().join("cfg.yml");
+        std::fs::write(&yaml_path, &yaml_str).unwrap();
+        std::fs::write(&yml_path, &yaml_str).unwrap();
+
+        let from_yaml = Config::load(yaml_path.to_str().unwrap()).await.unwrap();
+        let from_yml = Config::load(yml_path.to_str().unwrap()).await.unwrap();
+        assert_eq!(from_yaml.server.port, 9123);
+        assert_eq!(from_yml.server.port, 9123);
+
+        // load_with_env_override reads file and applies env overrides
+        guard.set("KEYMELD_ENVIRONMENT", "development");
+        guard.set("KEYMELD_HOST", "10.0.0.9");
+        guard.remove("KEYMELD_PORT");
+        let overridden = Config::load_with_env_override(Some(yaml_path.to_str().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(overridden.server.port, 9123);
+        assert_eq!(overridden.server.host, "10.0.0.9");
+
+        // find_environment_config(Production) either loads a production config or returns Err
+        // (never returns Default::default() which is Development).
+        if let Ok(cfg) = Config::find_environment_config(Environment::Production).await {
+            assert_eq!(cfg.environment, Environment::Production);
+        }
+    }
+
+    #[test]
+    fn rate_limit_gateway_limits_kms_retry_and_escrow_capabilities() {
+        // RateLimitConfig::validate checks each positive field individually
+        assert!(RateLimitConfig {
+            per_ip_requests_per_second: 0,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+
+        assert!(RateLimitConfig {
+            global_burst: 0,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+
+        assert!(RateLimitConfig {
+            global_requests_per_second: 0,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+
+        assert!(RateLimitConfig {
+            max_tracked_ips: 0,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+
+        // GatewayLimits::request_timeout and validate
+        let limits = GatewayLimits::default();
+        assert_eq!(limits.request_timeout(), Duration::from_secs(120));
+        assert!(limits.validate().is_ok());
+
+        let mut bad = limits.clone();
+        bad.default_max_signing_sessions = 0;
+        assert!(bad.validate().is_err());
+
+        let mut bad = limits.clone();
+        bad.max_request_size_bytes = 0;
+        assert!(bad.validate().is_err());
+
+        let mut bad = limits;
+        bad.request_timeout_secs = 0;
+        assert!(bad.validate().is_err());
+
+        // KmsConfig::is_local_kms
+        let remote = KmsConfig {
+            enabled: true,
+            endpoint_url: Some("https://kms.us-east-1.amazonaws.com".into()),
+            key_id: "k".into(),
+        };
+        assert!(!remote.is_local_kms());
+        assert!(!KmsConfig::default().is_local_kms());
+
+        let localhost = KmsConfig {
+            enabled: true,
+            endpoint_url: Some("http://localhost:4566".into()),
+            key_id: "k".into(),
+        };
+        assert!(localhost.is_local_kms());
+
+        let loopback = KmsConfig {
+            enabled: true,
+            endpoint_url: Some("http://127.0.0.1:4566".into()),
+            key_id: "k".into(),
+        };
+        assert!(loopback.is_local_kms());
+
+        // RetryConfig::from(&EnclaveConfig)
+        let enclave_cfg = EnclaveConfig {
+            max_retry_attempts: Some(9),
+            initial_retry_delay_ms: Some(777),
+            max_retry_delay_ms: Some(9999),
+            retry_backoff_multiplier: Some(3.5),
+            ..EnclaveConfig::default()
+        };
+        let retry = RetryConfig::from(&enclave_cfg);
+        assert_eq!(retry.max_attempts, 9);
+        assert_eq!(retry.initial_delay_ms, 777);
+        assert_eq!(retry.max_delay_ms, 9999);
+        assert!((retry.backoff_multiplier - 3.5).abs() < f64::EPSILON);
+
+        // Config::escrow_capabilities
+        assert_eq!(
+            Config::default().escrow_capabilities().unwrap().escrow,
+            cfg!(feature = "escrow")
+        );
+    }
+
+    #[test]
+    fn production_safety_and_readiness_checks_every_invariant() {
+        assert!(Config::default_for_environment(Environment::Development).is_safe_for_environment());
+
+        let prod = Config::default_for_environment(Environment::Production);
+        assert!(prod.is_safe_for_environment());
+        assert!(prod.validate().is_ok());
+        assert!(prod.validate_production_readiness().is_ok());
+
+        // Each security flag in is_safe_for_environment
+        let mut c = prod.clone();
+        c.security.enable_attestation = false;
+        assert!(!c.is_safe_for_environment());
+        assert!(c.validate_production_readiness().is_err());
+
+        let mut c = prod.clone();
+        c.security.strict_validation = false;
+        assert!(!c.is_safe_for_environment());
+
+        let mut c = prod.clone();
+        c.security.allow_insecure_connections = true;
+        assert!(!c.is_safe_for_environment());
+
+        let mut c = prod.clone();
+        c.security.require_tls = false;
+        assert!(!c.is_safe_for_environment());
+
+        let mut c = prod.clone();
+        c.development = Some(DevelopmentConfig::default());
+        assert!(!c.is_safe_for_environment());
+
+        // Non-production environment fails readiness
+        assert!(Config::default_for_environment(Environment::Development)
+            .validate_production_readiness()
+            .is_err());
+
+        // Relative database paths fail readiness
+        let mut c = prod.clone();
+        c.database.path = "./local.db".into();
+        assert!(c.validate_production_readiness().is_err());
+
+        let mut c = prod.clone();
+        c.database.path = "../parent.db".into();
+        assert!(c.validate_production_readiness().is_err());
+
+        // Default dev ports (8090 and 3000) fail both validate() and validate_production_readiness()
+        for dev_port in [8090, 3000] {
+            let mut c = prod.clone();
+            c.server.port = dev_port;
+            assert!(c.validate().is_err());
+            assert!(c.validate_production_readiness().is_err());
+        }
     }
 }

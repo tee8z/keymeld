@@ -1161,3 +1161,571 @@ fn the_binary_enclave_channel_appends_the_session_to_the_earlier_layout() {
         scoped
     );
 }
+
+#[test]
+fn escrow_constants_bounds_validation_and_protocol_invariants() {
+    // Explicit constant bounds assertions.
+    assert_eq!(MAX_PAYLOAD_BYTES, 8 * 1024 * 1024);
+    assert_eq!(MAX_WIRE_BYTES, 2 * MAX_PAYLOAD_BYTES);
+    assert_eq!(MAX_POLICY_BYTES, 256 * 1024);
+    assert_eq!(MAX_PREPARATION_CACHE_BYTES, 128 * 1024 * 1024);
+    assert_eq!(MAX_PREPARATION_REQUESTS_PER_PARTICIPANT, MAX_ACTIONS * 4);
+    assert_eq!(
+        PREPARATION_RESPONSE_RESERVATION_BYTES,
+        MAX_PAYLOAD_BYTES * 2 + 8192
+    );
+
+    // Identifier name() bounds: empty, 64 valid, 65 invalid, bad char invalid.
+    assert!(name("").is_err());
+    assert!(name(&"a".repeat(64)).is_ok());
+    assert!(name(&"a".repeat(65)).is_err());
+    assert!(name("bad space").is_err());
+
+    // decode() exact MAX_WIRE_BYTES vs MAX_WIRE_BYTES + 2.
+    let mut exact_wire = vec![b' '; MAX_WIRE_BYTES - 2];
+    exact_wire.extend_from_slice(b"{}");
+    assert!(decode::<serde_json::Value>(&exact_wire).is_ok());
+    let mut over_wire = vec![b' '; MAX_WIRE_BYTES];
+    over_wire.extend_from_slice(b"{}");
+    assert!(decode::<serde_json::Value>(&over_wire).is_err());
+
+    // EscrowContext::validate checks each nil field independently.
+    let base = fixture();
+    let mut ctx = base.context.clone();
+    ctx.escrow_id = Uuid::nil();
+    assert!(ctx.validate().is_err());
+    let mut ctx = base.context.clone();
+    ctx.keygen_session_id = SessionId::from(Uuid::nil());
+    assert!(ctx.validate().is_err());
+    let mut ctx = base.context.clone();
+    ctx.user_id = UserId::from(Uuid::nil());
+    assert!(ctx.validate().is_err());
+
+    // Condition::Unconditional accepts ConditionProof::None.
+    Condition::Unconditional
+        .verify(&ConditionProof::None)
+        .unwrap();
+    assert!(Condition::Unconditional
+        .verify(&ConditionProof::HashlockPreimage {
+            preimage: vec![1; 32],
+        })
+        .is_err());
+
+    // SigningScope::validate: empty, exact MAX_BATCH_ITEMS, MAX_BATCH_ITEMS + 1,
+    // nil subset_id, empty signers, exact MAX_SIGNERS, MAX_SIGNERS + 1, nil/dup signer user_id.
+    let make_item = |signers: Vec<ScopeSigner>| SigningItem {
+        item_id: Uuid::now_v7(),
+        message_digest: sha256(b"msg"),
+        subset_id: None,
+        signers,
+        tweak: KeyTweak::None,
+        adaptor: AdaptorContext::None,
+    };
+    let participant_signer = ScopeSigner {
+        user_id: base.context.user_id.clone(),
+        public_key: key(2),
+    };
+    let empty_batch = SigningScope {
+        session_tweak: KeyTweak::None,
+        batch: vec![],
+    };
+    assert!(empty_batch
+        .validate(&base.context, &base.participant_public_key)
+        .is_err());
+
+    let max_batch = SigningScope {
+        session_tweak: KeyTweak::None,
+        batch: (0..MAX_BATCH_ITEMS)
+            .map(|_| make_item(vec![participant_signer.clone()]))
+            .collect(),
+    };
+    max_batch
+        .validate(&base.context, &base.participant_public_key)
+        .unwrap();
+    let mut over_batch = max_batch;
+    over_batch
+        .batch
+        .push(make_item(vec![participant_signer.clone()]));
+    assert!(over_batch
+        .validate(&base.context, &base.participant_public_key)
+        .is_err());
+
+    let mut nil_subset_item = make_item(vec![participant_signer.clone()]);
+    nil_subset_item.subset_id = Some(Uuid::nil());
+    assert!(SigningScope {
+        session_tweak: KeyTweak::None,
+        batch: vec![nil_subset_item],
+    }
+    .validate(&base.context, &base.participant_public_key)
+    .is_err());
+
+    let empty_signers_err = SigningScope {
+        session_tweak: KeyTweak::None,
+        batch: vec![make_item(vec![])],
+    }
+    .validate(&base.context, &base.participant_public_key)
+    .unwrap_err();
+    assert!(empty_signers_err
+        .to_string()
+        .contains("Invalid escrow signing item or subset"));
+
+    // Generate MAX_SIGNERS + 1 distinct canonical keys (including participant key(2)).
+    let secp = Secp256k1::new();
+    let mut extra_signers: Vec<ScopeSigner> = (0..MAX_SIGNERS)
+        .map(|i| {
+            let mut secret = [0u8; 32];
+            secret[28..32].copy_from_slice(&((i as u32) + 100).to_be_bytes());
+            let pk =
+                PublicKey::from_secret_key(&secp, &SecretKey::from_byte_array(secret).unwrap());
+            ScopeSigner {
+                user_id: UserId::new_v7(),
+                public_key: PublicKeyBytes::new(&pk.serialize()).unwrap(),
+            }
+        })
+        .collect();
+    let mut exact_signers = extra_signers[..MAX_SIGNERS - 1].to_vec();
+    exact_signers.push(participant_signer.clone());
+    exact_signers.sort_by(|a, b| a.public_key.cmp(&b.public_key));
+    SigningScope {
+        session_tweak: KeyTweak::None,
+        batch: vec![make_item(exact_signers)],
+    }
+    .validate(&base.context, &base.participant_public_key)
+    .unwrap();
+
+    extra_signers.push(participant_signer.clone());
+    extra_signers.sort_by(|a, b| a.public_key.cmp(&b.public_key));
+    assert!(SigningScope {
+        session_tweak: KeyTweak::None,
+        batch: vec![make_item(extra_signers)],
+    }
+    .validate(&base.context, &base.participant_public_key)
+    .is_err());
+
+    let mut nil_user_signers = vec![
+        participant_signer.clone(),
+        ScopeSigner {
+            user_id: UserId::from(Uuid::nil()),
+            public_key: key(9),
+        },
+    ];
+    nil_user_signers.sort_by(|a, b| a.public_key.cmp(&b.public_key));
+    assert!(SigningScope {
+        session_tweak: KeyTweak::None,
+        batch: vec![make_item(nil_user_signers)],
+    }
+    .validate(&base.context, &base.participant_public_key)
+    .is_err());
+
+    let dup_user = UserId::new_v7();
+    let mut dup_user_signers = vec![
+        participant_signer,
+        ScopeSigner {
+            user_id: dup_user.clone(),
+            public_key: key(9),
+        },
+        ScopeSigner {
+            user_id: dup_user,
+            public_key: key(10),
+        },
+    ];
+    dup_user_signers.sort_by(|a, b| a.public_key.cmp(&b.public_key));
+    assert!(SigningScope {
+        session_tweak: KeyTweak::None,
+        batch: vec![make_item(dup_user_signers)],
+    }
+    .validate(&base.context, &base.participant_public_key)
+    .is_err());
+
+    // Permission::ReleaseSigningKey rejects mismatched recipient when public_key matches.
+    let key_perm = Permission::ReleaseSigningKey {
+        public_key: key(2),
+        recipient: Recipient {
+            encryption_public_key: key(5),
+        },
+    };
+    key_perm
+        .validate_action(
+            &Action::ReleaseSigningKey {
+                public_key: key(2),
+                recipient: Recipient {
+                    encryption_public_key: key(5),
+                },
+            },
+            &base,
+        )
+        .unwrap();
+    assert!(key_perm
+        .validate_action(
+            &Action::ReleaseSigningKey {
+                public_key: key(2),
+                recipient: Recipient {
+                    encryption_public_key: key(9),
+                },
+            },
+            &base,
+        )
+        .is_err());
+}
+
+#[test]
+fn escrow_policy_limits_deposits_verified_action_and_protocol_validation() {
+    // EscrowPolicy::validate secret count, grant count, verifier/unbound rules, and MAX_POLICY_BYTES.
+    let mut policy = fixture();
+    policy.secrets.clear();
+    for i in 0..MAX_SECRETS {
+        policy.secrets.insert(
+            if i == 0 {
+                "document-key".to_string()
+            } else {
+                format!("sec-{i}")
+            },
+            SecretCommitment::from_secret(&[3; 32]).unwrap(),
+        );
+    }
+    policy.validate().unwrap();
+    policy.secrets.insert(
+        "sec-extra".to_string(),
+        SecretCommitment::from_secret(&[3; 32]).unwrap(),
+    );
+    assert!(policy.validate().is_err());
+
+    let mut policy = fixture();
+    policy.grants.clear();
+    assert!(policy.validate().is_err());
+
+    let mut policy = fixture();
+    let sample_grant = policy.grants["release"].clone();
+    while policy.grants.len() < MAX_ACTIONS {
+        let idx = policy.grants.len();
+        policy
+            .grants
+            .insert(format!("g-{idx}"), sample_grant.clone());
+    }
+    policy.validate().unwrap();
+    policy.grants.insert("g-extra".to_string(), sample_grant);
+    assert!(policy.validate().is_err());
+
+    // Repetition::VerifierAuthorizedAttempts requires BOTH signing op and VerifierRule.
+    let mut p1 = fixture();
+    p1.verifier = Some(VerifierPolicy {
+        id: "v".into(),
+        version: 1,
+        policy_data: Payload::default(),
+    });
+    p1.grants.insert(
+        "bad-rep-cond".into(),
+        ActionGrant {
+            preparation: PreparationPolicy::Single,
+            repetition: Repetition::VerifierAuthorizedAttempts,
+            unbound: false,
+            condition: Condition::Unconditional,
+            operation: Permission::SignBip340,
+        },
+    );
+    assert!(p1
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("Per-attempt repetition"));
+
+    let mut p2 = fixture();
+    p2.verifier = Some(VerifierPolicy {
+        id: "v".into(),
+        version: 1,
+        policy_data: Payload::default(),
+    });
+    p2.grants.insert(
+        "bad-rep-op".into(),
+        ActionGrant {
+            preparation: PreparationPolicy::Single,
+            repetition: Repetition::VerifierAuthorizedAttempts,
+            unbound: false,
+            condition: Condition::VerifierRule { rule: "r".into() },
+            operation: Permission::ReleaseSecret {
+                name: "document-key".into(),
+                recipient: Recipient {
+                    encryption_public_key: key(5),
+                },
+            },
+        },
+    );
+    assert!(p2
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("Per-attempt repetition"));
+
+    // grant.unbound requires BOTH SignBip340 and VerifierRule.
+    let mut p3 = fixture();
+    p3.verifier = Some(VerifierPolicy {
+        id: "v".into(),
+        version: 1,
+        policy_data: Payload::default(),
+    });
+    p3.grants.insert(
+        "bad-unbound-cond".into(),
+        ActionGrant {
+            preparation: PreparationPolicy::Single,
+            repetition: Repetition::Once,
+            unbound: true,
+            condition: Condition::Unconditional,
+            operation: Permission::SignBip340,
+        },
+    );
+    assert!(p3
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("An unbound permission requires verifier-authorized BIP340 signing"));
+
+    let mut p4 = fixture();
+    p4.verifier = Some(VerifierPolicy {
+        id: "v".into(),
+        version: 1,
+        policy_data: Payload::default(),
+    });
+    p4.grants.insert(
+        "bad-unbound-op".into(),
+        ActionGrant {
+            preparation: PreparationPolicy::Single,
+            repetition: Repetition::Once,
+            unbound: true,
+            condition: Condition::VerifierRule { rule: "r".into() },
+            operation: Permission::Sign,
+        },
+    );
+    assert!(p4
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("An unbound permission requires verifier-authorized BIP340 signing"));
+
+    // Exact MAX_POLICY_BYTES succeeds; MAX_POLICY_BYTES + 1 fails.
+    let mut sized = fixture();
+    sized.context.application.namespace = "a".to_string();
+    sized.verifier = Some(VerifierPolicy {
+        id: "v".into(),
+        version: 1,
+        policy_data: Payload::new(vec![0u8; 190_000]).unwrap(),
+    });
+    let base_len = serde_json::to_vec(&sized).unwrap().len();
+    let needed = MAX_POLICY_BYTES - base_len;
+    let extra_raw = (needed / 4) * 3;
+    let rem = needed % 4;
+    sized.verifier.as_mut().unwrap().policy_data =
+        Payload::new(vec![0u8; 190_000 + extra_raw]).unwrap();
+    sized.context.application.namespace = "a".repeat(1 + rem);
+    let exact_len = serde_json::to_vec(&sized).unwrap().len();
+    assert_eq!(exact_len, MAX_POLICY_BYTES);
+    sized.validate().unwrap();
+
+    sized.context.application.namespace.push('a');
+    assert_eq!(
+        serde_json::to_vec(&sized).unwrap().len(),
+        MAX_POLICY_BYTES + 1
+    );
+    assert!(sized.validate().is_err());
+
+    // EscrowPolicy::digest and verify_deposits.
+    let mut dep_policy = fixture();
+    dep_policy.secrets.insert(
+        "second-key".into(),
+        SecretCommitment::from_secret(&[7; 32]).unwrap(),
+    );
+    let d1 = dep_policy.digest().unwrap();
+    assert_eq!(
+        d1,
+        authorization_digest("escrow-policy-v2", &dep_policy).unwrap()
+    );
+    assert_ne!(d1, [0; 32]);
+    assert_ne!(d1, [1; 32]);
+    assert_ne!(d1, fixture().digest().unwrap());
+
+    let dep_a = SecretDeposit {
+        name: "document-key".into(),
+        bytes: vec![3; 32],
+    };
+    let dep_b = SecretDeposit {
+        name: "second-key".into(),
+        bytes: vec![7; 32],
+    };
+    dep_policy.verify_deposits(&[dep_a, dep_b]).unwrap();
+    assert!(dep_policy.verify_deposits(&[]).is_err());
+    let dup_err = dep_policy
+        .verify_deposits(&[
+            SecretDeposit {
+                name: "document-key".into(),
+                bytes: vec![3; 32],
+            },
+            SecretDeposit {
+                name: "document-key".into(),
+                bytes: vec![3; 32],
+            },
+        ])
+        .unwrap_err();
+    assert!(dup_err.to_string().contains("Duplicate escrow deposit"));
+
+    // VerifiedAction accessors and ExecutionLedger::check digest mismatch with same attempt.
+    let signed_pol = signed();
+    let sign_act = signed_pol.policy.grants["sign"]
+        .operation
+        .exact()
+        .unwrap()
+        .clone();
+    let att = attempt(true);
+    let verified = signed_pol
+        .authorize(
+            &signed_pol.policy.context,
+            key(2).as_bytes(),
+            "sign",
+            &att,
+            &sign_act,
+            &proof(),
+        )
+        .unwrap();
+    assert_eq!(
+        verified.policy_digest(),
+        signed_pol.policy.digest().unwrap()
+    );
+    assert_eq!(verified.action_id(), "sign");
+    assert_eq!(verified.attempt_id(), att.attempt_id);
+    assert_ne!(verified.execution_digest(), [0; 32]);
+    assert_ne!(verified.execution_digest(), [1; 32]);
+
+    let mut ledger = ExecutionLedger::default();
+    assert_eq!(
+        ledger.record_success(&verified).unwrap(),
+        ExecutionStatus::Fresh
+    );
+    assert_eq!(ledger.check(&verified).unwrap(), ExecutionStatus::Replay);
+    let tampered_digest = VerifiedAction {
+        action: verified.action,
+        policy_digest: verified.policy_digest,
+        action_id: verified.action_id.clone(),
+        attempt: verified.attempt.clone(),
+        execution_digest: [0xee; 32],
+    };
+    assert!(ledger.check(&tampered_digest).is_err());
+
+    // ActionAttempt::validate rejects keygen_session_id or nil signing_session_id.
+    let same_session = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: Some(signed_pol.policy.context.keygen_session_id.clone()),
+    };
+    assert!(same_session
+        .validate(&sign_act, &signed_pol.policy.context)
+        .is_err());
+    let nil_session = ActionAttempt {
+        attempt_id: Uuid::now_v7(),
+        signing_session_id: Some(SessionId::from(Uuid::nil())),
+    };
+    assert!(nil_session
+        .validate(&sign_act, &signed_pol.policy.context)
+        .is_err());
+
+    // EscrowRegistration::verify fails when policy or secrets do not match.
+    let bad_reg = EscrowRegistration {
+        policy: signed_pol.clone(),
+        secrets: BTreeMap::new(),
+    };
+    assert!(bad_reg
+        .verify(&signed_pol.policy.context, key(2).as_bytes())
+        .is_err());
+
+    // Protocol types: From<Payload> for Vec<u8>, RequestContext CBOR & nil attempt_id,
+    // PrepareEscrowRequest MAX_ACTIONS & VerifierRule with Some(action),
+    // ExecuteEscrowRequest::validate, ReceiptContext::validate.
+    let raw_payload: Vec<u8> = Payload::new(vec![11, 22, 33]).unwrap().into();
+    assert_eq!(raw_payload, vec![11, 22, 33]);
+
+    let mut req_ctx = request_context(&signed_pol, Operation::Prepare);
+    let cbor_none = serde_cbor::to_vec(&req_ctx).unwrap();
+    let dec_none: RequestContext = serde_cbor::from_slice(&cbor_none).unwrap();
+    assert_eq!(dec_none, req_ctx);
+    req_ctx.keygen_session_id = Some(SessionId::new_v7());
+    let cbor_some = serde_cbor::to_vec(&req_ctx).unwrap();
+    let dec_some: RequestContext = serde_cbor::from_slice(&cbor_some).unwrap();
+    assert_eq!(dec_some, req_ctx);
+
+    let mut nil_attempt_ctx = request_context(&signed_pol, Operation::Prepare);
+    nil_attempt_ctx.attempt.as_mut().unwrap().attempt_id = Uuid::nil();
+    assert!(nil_attempt_ctx.validate().is_err());
+
+    let mut verifier_policy = fixture();
+    verifier_policy.verifier = Some(VerifierPolicy {
+        id: "v".into(),
+        version: 1,
+        policy_data: Payload::default(),
+    });
+    verifier_policy
+        .grants
+        .insert("v-sign".into(), bip340_grant(Repetition::Once));
+    verifier_policy.validate().unwrap();
+
+    let exact_prior = PrepareEscrowRequest {
+        schema_version: SCHEMA_VERSION,
+        binding_receipt: Payload::new(vec![1]).unwrap(),
+        action_id: "v-sign".into(),
+        attempt: ActionAttempt {
+            attempt_id: Uuid::now_v7(),
+            signing_session_id: None,
+        },
+        action: None,
+        action_parameters: Payload::default(),
+        prior_preparation_receipts: vec![Payload::new(vec![2]).unwrap(); MAX_ACTIONS],
+    };
+    exact_prior.validate(&verifier_policy).unwrap();
+    let mut over_prior = exact_prior.clone();
+    over_prior
+        .prior_preparation_receipts
+        .push(Payload::new(vec![2]).unwrap());
+    assert!(over_prior.validate(&verifier_policy).is_err());
+
+    let mut caller_action = exact_prior;
+    caller_action.action = Some(Action::SignBip340 {
+        scope: bip340_scope(key(2), 1),
+    });
+    let err = caller_action.validate(&verifier_policy).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("Verifier action cannot be supplied by the caller"));
+
+    let valid_exec = ExecuteEscrowRequest {
+        schema_version: SCHEMA_VERSION,
+        prepared_receipt: Payload::new(vec![9]).unwrap(),
+        proof: ConditionProof::HashlockPreimage {
+            preimage: vec![4; 32],
+        },
+    };
+    valid_exec.validate().unwrap();
+    assert!(ExecuteEscrowRequest {
+        schema_version: SCHEMA_VERSION,
+        prepared_receipt: Payload::default(),
+        proof: ConditionProof::None,
+    }
+    .validate()
+    .is_err());
+    assert!(ExecuteEscrowRequest {
+        schema_version: SCHEMA_VERSION,
+        prepared_receipt: Payload::new(vec![9]).unwrap(),
+        proof: ConditionProof::HashlockPreimage { preimage: vec![] },
+    }
+    .validate()
+    .is_err());
+
+    let valid_receipt_ctx = ReceiptContext {
+        schema_version: SCHEMA_VERSION,
+        enclave_id: crate::EnclaveId::new(1),
+        enclave_key_epoch: 1,
+        request: request_context(&signed_pol, Operation::Bind),
+        request_digest: [5; 32],
+    };
+    valid_receipt_ctx.validate().unwrap();
+    let mut bad_receipt_ctx = valid_receipt_ctx.clone();
+    bad_receipt_ctx.schema_version = 999;
+    assert!(bad_receipt_ctx.validate().is_err());
+    let mut bad_receipt_req = valid_receipt_ctx;
+    bad_receipt_req.request.request_id = Uuid::nil();
+    assert!(bad_receipt_req.validate().is_err());
+}

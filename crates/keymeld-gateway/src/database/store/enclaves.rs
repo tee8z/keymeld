@@ -179,3 +179,55 @@ impl EnclaveStore {
         Ok(row)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::store::initialize_writer_connection;
+
+    #[tokio::test]
+    async fn enclave_store_get_all_health_and_invalidate_cache() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        initialize_writer_connection(&mut conn).await.unwrap();
+
+        let store = EnclaveStore;
+        let t0 = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        store
+            .update_health(
+                &mut conn,
+                &UpdateEnclaveHealthOwned {
+                    enclave_id: 1,
+                    public_key: Some("02abcd".to_string()),
+                    is_healthy: true,
+                    cache_duration_secs: 600,
+                    attestation_document: Some("doc".to_string()),
+                    key_epoch: Some(1),
+                    key_generation_time: Some(1_700_000_000),
+                    startup_time: Some(1_700_000_000),
+                    active_sessions: Some(2),
+                },
+                t0,
+            )
+            .await
+            .unwrap();
+        drop(conn);
+
+        let all = store.get_all_health(&pool).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].enclave_id, 1);
+        assert_eq!(all[0].expires_at, 1_700_000_600);
+
+        let mut conn = pool.acquire().await.unwrap();
+        let t1 = OffsetDateTime::from_unix_timestamp(1_700_000_050).unwrap();
+        store.invalidate_cache(&mut conn, 1, t1).await.unwrap();
+        drop(conn);
+
+        let after = store.get_health(&pool, 1).await.unwrap().unwrap();
+        assert_eq!(after.expires_at, 1_700_000_050);
+    }
+}

@@ -138,7 +138,23 @@ mod tests {
 
         let creds2 = SessionCredentials::from_session_secret(&secret).unwrap();
         assert_eq!(creds1.public_key_bytes(), creds2.public_key_bytes());
-        assert_eq!(creds1.session_secret_hex(), creds2.session_secret_hex());
+        assert_eq!(creds1.session_secret_hex(), hex::encode(secret));
+        assert_eq!(creds2.session_secret_hex(), hex::encode(secret));
+    }
+
+    #[test]
+    fn drop_zeroizes_seed() {
+        let mut creds = std::mem::ManuallyDrop::new(
+            SessionCredentials::from_session_secret(&[0x42u8; 32]).unwrap(),
+        );
+        let ptr: *mut SessionCredentials = &mut *creds;
+        // SAFETY: `ptr` points to the live stack slot owned by `ManuallyDrop`,
+        // which will not run `Drop` again. `seed` is a plain `[u8; 32]` array.
+        let after_drop = unsafe {
+            std::ptr::drop_in_place(ptr);
+            std::ptr::read_volatile(std::ptr::addr_of!((*ptr).seed))
+        };
+        assert_eq!(after_drop, [0u8; 32]);
     }
 
     #[test]

@@ -201,4 +201,203 @@ mod tests {
         assert!(result.is_ok());
         assert!(result.unwrap().is_some());
     }
+
+    #[tokio::test]
+    async fn configure_enclave_with_kms_handles_first_boot_live_restart_and_rotation() {
+        use crate::{
+            config::DatabaseConfig,
+            enclave::channel::{AuthenticatedEnclaveClient, ChannelCredentials},
+        };
+        use keymeld_core::{
+            enclave_channel::{ChannelChallenge, ChannelRequest, ChannelResponse, SignedOutcome},
+            managed_socket::{
+                config::TimeoutConfig, create_server_handler, transport::SocketConnector,
+                RequestRateTracker, ServerCommandHandler,
+            },
+            protocol::{ConfiguredResponse, Outcome, PublicInfoResponse},
+        };
+        use std::{
+            future::Future,
+            pin::Pin,
+            sync::{atomic::AtomicU32, Arc, Mutex},
+        };
+
+        struct MockEnclave {
+            enclave_id: EnclaveId,
+            enclave_secret: [u8; 32],
+            live_public_key: Mutex<String>,
+            recorded_configures: Mutex<Vec<ConfigureCommand>>,
+        }
+
+        impl ServerCommandHandler<ChannelRequest, ChannelResponse> for MockEnclave {
+            fn handle_command(
+                &self,
+                request: ChannelRequest,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<ChannelResponse>> + Send + '_>>
+            {
+                Box::pin(async move {
+                    let sk = secp256k1::SecretKey::from_byte_array(self.enclave_secret)?;
+                    let pk =
+                        secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::new(), &sk);
+                    match request {
+                        ChannelRequest::Challenge { .. } => {
+                            Ok(ChannelResponse::Challenge(Box::new(ChannelChallenge {
+                                enclave_id: self.enclave_id,
+                                boot_id: [7; 32],
+                                public_key: pk.serialize().to_vec(),
+                                attestation: None,
+                            })))
+                        }
+                        ChannelRequest::Execute(signed) => {
+                            let response = match &signed.command.command {
+                                EnclaveCommand::System(SystemCommand::GetPublicInfo) => {
+                                    let current_pk = self.live_public_key.lock().unwrap().clone();
+                                    EnclaveOutcome::System(SystemOutcome::PublicInfo(
+                                        PublicInfoResponse {
+                                            authorization_protocol_version: 1,
+                                            public_key: current_pk,
+                                            attestation_document: None,
+                                            active_sessions: 0,
+                                            uptime_seconds: 1,
+                                            key_epoch: 1,
+                                            key_generation_time: 1,
+                                        },
+                                    ))
+                                }
+                                EnclaveCommand::System(SystemCommand::Configure(cmd)) => {
+                                    self.recorded_configures.lock().unwrap().push(cmd.clone());
+                                    let newly_generated = cmd.encrypted_dek.is_none();
+                                    EnclaveOutcome::System(SystemOutcome::Configured(
+                                        ConfiguredResponse {
+                                            encrypted_dek: vec![0x11; 16],
+                                            encrypted_private_key: vec![0x22; 32],
+                                            public_key: pk.serialize().to_vec(),
+                                            newly_generated,
+                                        },
+                                    ))
+                                }
+                                other => anyhow::bail!("unexpected command: {other:?}"),
+                            };
+                            let outcome = Outcome::new(signed.command.clone(), response);
+                            let signed_outcome =
+                                SignedOutcome::sign(&signed, outcome, &self.enclave_secret)?;
+                            Ok(ChannelResponse::Executed(Box::new(signed_outcome)))
+                        }
+                    }
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new(&DatabaseConfig {
+            path: dir.path().join("kms.sqlite").to_string_lossy().into_owned(),
+            max_connections: 5,
+            connection_timeout_secs: 5,
+            idle_timeout_secs: Some(60),
+            enable_wal_mode: Some(true),
+        })
+        .await
+        .unwrap();
+
+        let enclave_id = EnclaveId::new(1);
+        let mock = Arc::new(MockEnclave {
+            enclave_id,
+            enclave_secret: [5; 32],
+            live_public_key: Mutex::new(String::new()),
+            recorded_configures: Mutex::new(Vec::new()),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handler = mock.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let conn = create_server_handler(handler.clone(), Arc::new(AtomicU32::new(0)));
+                tokio::spawn(async move {
+                    let _ = conn
+                        .handle(
+                            stream,
+                            Arc::new(RequestRateTracker::new()),
+                            TimeoutConfig::default(),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let creds =
+            Arc::new(ChannelCredentials::dangerous_trust_unattested_enclaves([6; 32]).unwrap());
+        let client = AuthenticatedEnclaveClient::new(
+            enclave_id,
+            SocketConnector::tcp("127.0.0.1", port),
+            &TimeoutConfig::default(),
+            creds,
+        );
+
+        let kms_v1 = KmsConfig {
+            enabled: true,
+            endpoint_url: Some("http://localhost:4566".to_string()),
+            key_id: "kms-key-v1".to_string(),
+        };
+
+        // 1. Live enclave already configured without persisted DB keys must fail.
+        *mock.live_public_key.lock().unwrap() = "02abcdef".to_string();
+        assert!(
+            configure_enclave_with_kms(enclave_id, &client, &db, &kms_v1)
+                .await
+                .is_err()
+        );
+
+        // 2. First boot (empty live_public_key) configures enclave and stores master key in DB.
+        *mock.live_public_key.lock().unwrap() = String::new();
+        configure_enclave_with_kms(enclave_id, &client, &db, &kms_v1)
+            .await
+            .unwrap();
+        let stored = db
+            .get_enclave_master_key(enclave_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.kms_key_id, "kms-key-v1");
+        assert_eq!(mock.recorded_configures.lock().unwrap().len(), 1);
+        assert!(mock.recorded_configures.lock().unwrap()[0]
+            .encrypted_dek
+            .is_none());
+
+        // 3. Restart with SAME kms_key_id passes existing encrypted_dek & encrypted_private_key.
+        configure_enclave_with_kms(enclave_id, &client, &db, &kms_v1)
+            .await
+            .unwrap();
+        {
+            let recorded = mock.recorded_configures.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert!(recorded[1].encrypted_dek.is_some());
+            assert!(recorded[1].encrypted_private_key.is_some());
+        }
+
+        // 4. Key rotation (DIFFERENT kms_key_id) clears encrypted_dek & encrypted_private_key.
+        let kms_v2 = KmsConfig {
+            enabled: true,
+            endpoint_url: Some("http://localhost:4566".to_string()),
+            key_id: "kms-key-v2".to_string(),
+        };
+        configure_enclave_with_kms(enclave_id, &client, &db, &kms_v2)
+            .await
+            .unwrap();
+        {
+            let recorded = mock.recorded_configures.lock().unwrap();
+            assert_eq!(recorded.len(), 3);
+            assert!(recorded[2].encrypted_dek.is_none());
+            assert!(recorded[2].encrypted_private_key.is_none());
+        }
+        let rotated = db
+            .get_enclave_master_key(enclave_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rotated.kms_key_id, "kms-key-v2");
+
+        server.abort();
+    }
 }

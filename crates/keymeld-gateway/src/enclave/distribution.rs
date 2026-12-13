@@ -625,4 +625,93 @@ mod tests {
             )
             .is_err());
     }
+
+    #[test]
+    fn single_enclave_rejects_single_participant_and_three_enclaves_preserve_round_robin() {
+        let e0 = EnclaveId::from(0);
+        let e1 = EnclaveId::from(1);
+        let e2 = EnclaveId::from(2);
+        let u0 = UserId::new_v7();
+        let u1 = UserId::new_v7();
+        let u2 = UserId::new_v7();
+
+        // Single-enclave manager must still reject a 1-participant session (user_ids.len() > 1).
+        let single_enclave_mgr = EnclaveAssignmentManager::new(vec![e0]);
+        assert!(single_enclave_mgr
+            .plan_enclaves_for_session_with_coordinator(
+                SessionId::new_v7(),
+                std::slice::from_ref(&u0),
+                &u0,
+                e0,
+            )
+            .is_err());
+
+        // With 3 enclaves [e0, e1, e2], coordinator=u0 on e0, remaining=[u1, u2]:
+        // round-robin gives u1->e0, u2->e1 -> used_enclaves={e0, e1} (len == 2).
+        // Because len == 2 is NOT < 2, u1 must stay on e0 (not overwritten to e1).
+        let three_enclave_mgr = EnclaveAssignmentManager::new(vec![e0, e1, e2]);
+        let assignment = three_enclave_mgr
+            .plan_enclaves_for_session_with_coordinator(
+                SessionId::new_v7(),
+                &[u0.clone(), u1.clone(), u2.clone()],
+                &u0,
+                e0,
+            )
+            .unwrap();
+        assert_eq!(assignment.get_user_enclave(&u0), Some(e0));
+        assert_eq!(assignment.get_user_enclave(&u1), Some(e0));
+        assert_eq!(assignment.get_user_enclave(&u2), Some(e1));
+    }
+
+    #[test]
+    fn restore_and_query_session_assignments_by_enclave_and_role() {
+        let e1 = EnclaveId::from(1);
+        let e2 = EnclaveId::from(2);
+        let e3 = EnclaveId::from(3);
+        let manager = EnclaveAssignmentManager::new(vec![e1, e2, e3]);
+
+        let s1 = SessionId::new_v7();
+        let s2 = SessionId::new_v7();
+        let u1 = UserId::new_v7();
+        let u2 = UserId::new_v7();
+
+        let a1 = SessionAssignment {
+            session_id: s1.clone(),
+            coordinator_user_id: u1.clone(),
+            coordinator_enclave: e1,
+            user_enclave_assignments: BTreeMap::from([(u1.clone(), e1), (u2.clone(), e2)]),
+            created_at: 100,
+        };
+        let a2 = SessionAssignment {
+            session_id: s2.clone(),
+            coordinator_user_id: u2.clone(),
+            coordinator_enclave: e2,
+            user_enclave_assignments: BTreeMap::from([(u1, e2), (u2, e2)]),
+            created_at: 200,
+        };
+
+        manager.restore_assignment(a1);
+        manager.restore_session_assignment(a2);
+
+        let all = manager.get_all_assignments();
+        assert_eq!(all.len(), 2);
+        assert!(all.contains_key(&s1));
+        assert!(all.contains_key(&s2));
+
+        assert!(manager.is_coordinator_for_any_session(&e1));
+        assert!(manager.is_coordinator_for_any_session(&e2));
+        assert!(!manager.is_coordinator_for_any_session(&e3));
+
+        assert_eq!(manager.get_coordinator_sessions(&e1), vec![s1.clone()]);
+        assert_eq!(manager.get_coordinator_sessions(&e2), vec![s2.clone()]);
+        assert!(manager.get_coordinator_sessions(&e3).is_empty());
+
+        assert_eq!(manager.get_user_sessions(&e1), vec![s1.clone()]);
+        let mut e2_sessions = manager.get_user_sessions(&e2);
+        e2_sessions.sort();
+        let mut expected_e2 = vec![s1, s2];
+        expected_e2.sort();
+        assert_eq!(e2_sessions, expected_e2);
+        assert!(manager.get_user_sessions(&e3).is_empty());
+    }
 }

@@ -589,7 +589,7 @@ async fn handle_restore_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keymeld_core::{identifiers::KeyId, UserId};
+    use keymeld_core::{identifiers::KeyId, EnclaveId, UserId};
 
     /// Create a valid approval signature for testing
     fn create_approval_signature(
@@ -940,5 +940,178 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, UserKeyOutcome::KeyRestored(_)));
         assert!(store.has_key(&user_id, &key_id));
+    }
+
+    #[tokio::test]
+    async fn import_valid_key_approval_boundaries_and_sign_single_hashing() {
+        let store = UserKeyStore::new();
+        let (enclave_sk, enclave_pk) = SecureCrypto::generate_enclave_keypair().unwrap();
+        let enclave_ctx = EnclaveSharedContext::new(
+            EnclaveId::new(1),
+            enclave_pk.serialize().to_vec(),
+            enclave_sk.secret_bytes().to_vec(),
+            None,
+            keymeld_core::managed_socket::config::TimeoutConfig::default(),
+        );
+
+        let user_id = UserId::new_v7();
+        let key_id = KeyId::new_v7();
+        let user_sk = SecretKey::from_byte_array([0x44; 32]).unwrap();
+        let (auth_sk, auth_pk) = SecureCrypto::derive_session_auth_keypair(
+            &user_sk.secret_bytes(),
+            "single_signer_auth",
+        )
+        .unwrap();
+
+        // 1. Valid 32-byte ImportUserKeyCommand succeeds.
+        let enc_priv =
+            hex::encode(SecureCrypto::ecies_encrypt(&enclave_pk, &user_sk.secret_bytes()).unwrap());
+        let import_outcome = handle_user_key_command(
+            UserKeyCommand::ImportKey(ImportUserKeyCommand {
+                user_id: user_id.clone(),
+                key_id: key_id.clone(),
+                encrypted_private_key: enc_priv,
+                auth_pubkey: auth_pk.serialize().to_vec(),
+            }),
+            &store,
+            &enclave_ctx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(import_outcome, UserKeyOutcome::KeyImported(_)));
+
+        let sign_approval = |enc_msg: &str, ts: u64| {
+            let mut hasher = Sha256::new();
+            hasher.update(enc_msg.as_bytes());
+            hasher.update(key_id.to_string().as_bytes());
+            hasher.update(ts.to_le_bytes());
+            let hash: [u8; 32] = hasher.finalize().into();
+            Secp256k1::new()
+                .sign_ecdsa(Message::from_digest(hash), &auth_sk)
+                .serialize_compact()
+                .to_vec()
+        };
+
+        let make_sign_cmd =
+            |enc_msg: String, enc_secret: String, ts: u64, sig_type: SignatureType| {
+                let sig = sign_approval(&enc_msg, ts);
+                SignSingleCommand {
+                    user_id: user_id.clone(),
+                    key_id: key_id.clone(),
+                    encrypted_message: enc_msg,
+                    encrypted_session_secret: enc_secret,
+                    signature_type: sig_type,
+                    approval_signature: sig,
+                    approval_timestamp: ts,
+                }
+            };
+
+        // 2. Approval timestamp boundaries: past -10s, exact -300s, and exact +30s all succeed
+        // when checked within a single wall-clock second.
+        loop {
+            let t0 = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let c_recent = make_sign_cmd("aa".into(), "bb".into(), t0 - 10, SignatureType::Ecdsa);
+            let c_past = make_sign_cmd(
+                "aa".into(),
+                "bb".into(),
+                t0 - MAX_APPROVAL_TIMESTAMP_AGE_SECS,
+                SignatureType::Ecdsa,
+            );
+            let c_future = make_sign_cmd(
+                "aa".into(),
+                "bb".into(),
+                t0 + MAX_APPROVAL_FUTURE_SKEW_SECS,
+                SignatureType::Ecdsa,
+            );
+            let r_recent = validate_approval_signature(&c_recent, &auth_pk.serialize());
+            let r_past = validate_approval_signature(&c_past, &auth_pk.serialize());
+            let r_future = validate_approval_signature(&c_future, &auth_pk.serialize());
+            let t1 = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            if t0 == t1 {
+                r_recent.unwrap();
+                r_past.unwrap();
+                r_future.unwrap();
+                break;
+            }
+        }
+
+        // 3. handle_sign_single signs 32-byte digests directly and SHA-256-hashes other lengths
+        // for both SchnorrBip340 and Ecdsa.
+        let session_secret = SessionSecret::new_random();
+        let enc_session_secret = hex::encode(
+            SecureCrypto::ecies_encrypt(&enclave_pk, session_secret.as_bytes()).unwrap(),
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let secp = Secp256k1::new();
+        let user_pk = PublicKey::from_secret_key(&secp, &user_sk);
+        let (xonly_pk, _) = user_pk.x_only_public_key();
+
+        let digest_32 = [0x55u8; 32];
+        let short_msg = b"not-32-bytes";
+        let short_hash: [u8; 32] = Sha256::digest(short_msg).into();
+
+        for (raw_msg, expected_digest) in [
+            (digest_32.as_slice(), digest_32),
+            (short_msg.as_slice(), short_hash),
+        ] {
+            let enc_msg = keymeld_core::validation::encrypt_session_data(
+                &hex::encode(raw_msg),
+                &session_secret.to_hex(),
+            )
+            .unwrap();
+
+            // SchnorrBip340
+            let cmd = make_sign_cmd(
+                enc_msg.clone(),
+                enc_session_secret.clone(),
+                now,
+                SignatureType::SchnorrBip340,
+            );
+            let UserKeyOutcome::SingleSignature(resp) =
+                handle_sign_single(cmd, &store, &enclave_ctx).await.unwrap()
+            else {
+                panic!("expected SingleSignature");
+            };
+            let sig_bytes = keymeld_core::validation::decrypt_signature_with_secret(
+                &resp.encrypted_signature,
+                &session_secret.to_hex(),
+            )
+            .unwrap();
+            let schnorr_sig =
+                secp256k1::schnorr::Signature::from_byte_array(sig_bytes.try_into().unwrap());
+            secp.verify_schnorr(&schnorr_sig, &expected_digest, &xonly_pk)
+                .unwrap();
+
+            // Ecdsa
+            let cmd = make_sign_cmd(
+                enc_msg,
+                enc_session_secret.clone(),
+                now,
+                SignatureType::Ecdsa,
+            );
+            let UserKeyOutcome::SingleSignature(resp) =
+                handle_sign_single(cmd, &store, &enclave_ctx).await.unwrap()
+            else {
+                panic!("expected SingleSignature");
+            };
+            let sig_bytes = keymeld_core::validation::decrypt_signature_with_secret(
+                &resp.encrypted_signature,
+                &session_secret.to_hex(),
+            )
+            .unwrap();
+            let ecdsa_sig = EcdsaSignature::from_compact(&sig_bytes).unwrap();
+            secp.verify_ecdsa(Message::from_digest(expected_digest), &ecdsa_sig, &user_pk)
+                .unwrap();
+        }
     }
 }

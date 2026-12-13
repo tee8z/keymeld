@@ -309,4 +309,50 @@ mod tests {
         assert_eq!(received_commands.load(Ordering::SeqCst), 0);
         server.abort();
     }
+
+    #[tokio::test]
+    async fn channel_credentials_verifies_attestation_and_from_env_skips_blank_pcrs() {
+        let _lock = crate::config::ENV_LOCK.lock().await;
+
+        let policy = AttestationPolicy::new(BTreeMap::from([(0, vec![0xAA; 48])])).unwrap();
+        let attested = ChannelCredentials::new([1; 32], policy).unwrap();
+        assert!(attested.verifies_attestation());
+        let unattested = ChannelCredentials::dangerous_trust_unattested_enclaves([1; 32]).unwrap();
+        assert!(!unattested.verifies_attestation());
+
+        let keys = [
+            "KEYMELD_GATEWAY_SIGNING_KEY_FILE",
+            "KEYMELD_DANGEROUS_TRUST_UNATTESTED_ENCLAVES",
+            "KEYMELD_ENCLAVE_PCR0",
+            "KEYMELD_ENCLAVE_PCR8",
+        ];
+        struct Restore(Vec<(&'static str, Option<String>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(keys.iter().map(|&k| (k, std::env::var(k).ok())).collect());
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("channel.key");
+        generate_gateway_credential(&key_path).unwrap();
+
+        std::env::set_var(
+            "KEYMELD_GATEWAY_SIGNING_KEY_FILE",
+            key_path.to_string_lossy().as_ref(),
+        );
+        std::env::remove_var("KEYMELD_DANGEROUS_TRUST_UNATTESTED_ENCLAVES");
+        std::env::set_var("KEYMELD_ENCLAVE_PCR0", "aa".repeat(48));
+        // Whitespace-only PCR8 must be ignored rather than failing hex decoding
+        std::env::set_var("KEYMELD_ENCLAVE_PCR8", "   ");
+
+        let from_env = ChannelCredentials::from_env().unwrap();
+        assert!(from_env.verifies_attestation());
+    }
 }

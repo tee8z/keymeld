@@ -392,4 +392,59 @@ mod tests {
         assert_eq!(handler.completed.lock().await.len(), 1);
         server.abort();
     }
+
+    #[test]
+    fn channel_policy_from_env_defaults_to_attested_mode_when_dangerous_flag_unset() {
+        struct EnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+        impl EnvGuard {
+            fn capture(keys: &[&'static str]) -> Self {
+                Self {
+                    saved: keys.iter().map(|&k| (k, std::env::var(k).ok())).collect(),
+                }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _guard = EnvGuard::capture(&[
+            "ENCLAVE_GATEWAY_PUBLIC_KEY",
+            "ENCLAVE_KMS_KEY_ID",
+            "ENCLAVE_KMS_ENDPOINT",
+            "AWS_REGION",
+        ]);
+        let pk_hex = hex::encode(
+            PublicKey::from_secret_key(
+                &Secp256k1::new(),
+                &SecretKey::from_byte_array([1; 32]).unwrap(),
+            )
+            .serialize(),
+        );
+        std::env::set_var("ENCLAVE_GATEWAY_PUBLIC_KEY", &pk_hex);
+        std::env::set_var("ENCLAVE_KMS_KEY_ID", "alias/dev-only");
+        std::env::set_var("ENCLAVE_KMS_ENDPOINT", "http://127.0.0.1:4566");
+        std::env::remove_var("AWS_REGION");
+
+        // Unless KEYMELD_DANGEROUS_TRUST_UNATTESTED_ENCLAVES == "true", dev endpoints/aliases fail.
+        if std::env::var("KEYMELD_DANGEROUS_TRUST_UNATTESTED_ENCLAVES").as_deref() != Ok("true") {
+            assert!(ChannelPolicy::from_env().is_err());
+        }
+
+        std::env::set_var(
+            "ENCLAVE_KMS_KEY_ID",
+            "arn:aws:kms:us-west-2:123456789012:key/12345678-1234-1234-1234-123456789abc",
+        );
+        std::env::set_var("ENCLAVE_KMS_ENDPOINT", "aws-kms");
+        let policy = ChannelPolicy::from_env().unwrap();
+        assert_eq!(policy.kms_endpoint, "aws-kms");
+    }
 }

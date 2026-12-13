@@ -187,3 +187,80 @@ impl std::fmt::Debug for VerifierRegistry {
 fn invalid(message: &str) -> VerificationError {
     EnclaveError::Validation(ValidationError::Other(message.into()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubVerifier {
+        id: &'static str,
+        caps: Vec<u8>,
+    }
+
+    impl EscrowVerifier for StubVerifier {
+        fn descriptor(&self) -> VerifierDescriptor {
+            VerifierDescriptor {
+                id: self.id.to_string(),
+                version: 1,
+            }
+        }
+        fn capabilities(&self) -> Result<Payload, VerificationError> {
+            Payload::new(self.caps.clone()).map_err(|e| invalid(&e.to_string()))
+        }
+        fn validate_registration(
+            &self,
+            _context: RegistrationView<'_>,
+        ) -> Result<(), VerificationError> {
+            Ok(())
+        }
+        fn bind(
+            &self,
+            _context: BindView<'_>,
+            _binding_data: &Payload,
+        ) -> Result<Payload, VerificationError> {
+            Ok(Payload::default())
+        }
+        fn prepare<'a>(
+            &'a self,
+            _context: PreparationView<'a>,
+            _action_parameters: &'a Payload,
+        ) -> VerificationFuture<'a, PreparedAction> {
+            Box::pin(async { Err(invalid("unused")) })
+        }
+        fn verify_execution<'a>(
+            &'a self,
+            _context: ExecutionView<'a>,
+            _prepared: &'a PreparedAction,
+            _evidence: &'a Payload,
+        ) -> VerificationFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn verifier_registry_describe_returns_info_and_enforces_capability_size_limit() {
+        let small = VerifierRegistry::new(vec![Arc::new(StubVerifier {
+            id: "small",
+            caps: vec![7u8; 16],
+        })])
+        .unwrap();
+        let described = small.describe().unwrap();
+        assert_eq!(described.len(), 1);
+        assert_eq!(described[0].descriptor.id, "small");
+        assert_eq!(described[0].capabilities.as_bytes(), &[7u8; 16]);
+
+        let exact = VerifierRegistry::new(vec![Arc::new(StubVerifier {
+            id: "exact",
+            caps: vec![0u8; 8192],
+        })])
+        .unwrap();
+        assert_eq!(exact.describe().unwrap().len(), 1);
+
+        let oversized = VerifierRegistry::new(vec![Arc::new(StubVerifier {
+            id: "oversized",
+            caps: vec![0u8; 8193],
+        })])
+        .unwrap();
+        assert!(oversized.describe().is_err());
+    }
+}

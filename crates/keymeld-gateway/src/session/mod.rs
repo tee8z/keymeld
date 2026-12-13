@@ -116,3 +116,77 @@ impl sqlx::Decode<'_, sqlx::Sqlite> for SessionKind {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keymeld_core::identifiers::SessionId;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn session_as_ref_and_active_states_delegate_to_variants() {
+        let keygen = Session::Keygen(KeygenSessionStatus::Failed(KeygenFailed {
+            keygen_session_id: SessionId::new_v7(),
+            coordinator_pubkey: None,
+            coordinator_encrypted_private_key: None,
+            session_public_key: None,
+            coordinator_enclave_id: None,
+            expected_participants: vec![],
+            registered_participants: BTreeMap::new(),
+            created_at: 0,
+            failed_at: 0,
+            error: "boom".into(),
+            failed_due_to_enclave_restart: None,
+        }));
+        assert_eq!(keygen.as_ref(), "failed");
+
+        let signing = Session::Signing(SigningSessionStatus::Failed(SigningFailed {
+            signing_session_id: SessionId::new_v7(),
+            keygen_session_id: SessionId::new_v7(),
+            expected_participants: vec![],
+            registered_participants: BTreeMap::new(),
+            coordinator_encrypted_private_key: None,
+            created_at: 0,
+            expires_at: 0,
+            error: "boom".into(),
+            inherited_enclave_epochs: BTreeMap::new(),
+        }));
+        assert_eq!(signing.as_ref(), "failed");
+
+        let active_kg = Session::active_keygen_states();
+        assert!(!active_kg.is_empty());
+        assert_eq!(
+            format!("{active_kg:?}"),
+            format!("{:?}", KeygenSessionStatus::active_states())
+        );
+
+        let active_sg = Session::active_signing_states();
+        assert!(!active_sg.is_empty());
+        assert_eq!(
+            format!("{active_sg:?}"),
+            format!("{:?}", SigningSessionStatus::active_states())
+        );
+    }
+
+    #[tokio::test]
+    async fn session_kind_sqlite_decode_roundtrips_keygen_and_signing() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+
+        let kg: SessionKind = sqlx::query_scalar("SELECT 'keygen'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(kg, SessionKind::Keygen));
+
+        let sg: SessionKind = sqlx::query_scalar("SELECT 'signing'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(sg, SessionKind::Signing));
+
+        let bad = sqlx::query_scalar::<_, SessionKind>("SELECT 'unknown'")
+            .fetch_one(&pool)
+            .await;
+        assert!(bad.is_err());
+    }
+}

@@ -1549,3 +1549,1234 @@ mod command_response_tests {
         assert!(matches!(spent, SdkError::EscrowPreparationExhausted { .. }));
     }
 }
+
+#[cfg(test)]
+mod confidential_session_mutation_tests {
+    use super::*;
+    use keymeld_core::{
+        authorization::{
+            ParticipantRoster, RegistrationAuthorization, RegistrationContext,
+            SessionAuthorizationManifest,
+        },
+        confidential::{ConfidentialRequest, ConfidentialResponse, EnclaveEnvelope},
+        protocol::{
+            EncryptedParticipantPublicKey, FinalSignatureResponse, KeygenInitializedResponse,
+            NoncesResponse, PartialSignatureResponse, ParticipantsAddedBatchResponse,
+            RegistrationValidatedResponse, SubsetDefinition, TaprootTweak,
+        },
+        KeyAggContext, PublicKey,
+    };
+    use secp256k1::SecretKey;
+
+    struct NoopCheckpoint;
+    impl ConfidentialCheckpoint for NoopCheckpoint {
+        fn save<'a>(&'a self, _journal: &'a ConfidentialJournal) -> CheckpointFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn keypair(seed: u8) -> ([u8; 32], SecretKey, Vec<u8>) {
+        let bytes = [seed; 32];
+        let sk = SecretKey::from_byte_array(bytes).unwrap();
+        let pk = sk.public_key(secp256k1::SECP256K1).serialize().to_vec();
+        (bytes, sk, pk)
+    }
+
+    struct TestFixture {
+        manifest: SignedSessionManifest,
+        recipients: EnclaveRecipientAuthorization,
+        expected_epochs: BTreeMap<EnclaveId, u64>,
+        credentials: SessionCredentials,
+        authority: AuthorizationCredentials,
+        reply_key: AuthorizationCredentials,
+        enclave_keys: BTreeMap<EnclaveId, ([u8; 32], SecretKey, Vec<u8>, u64)>,
+        registrations: BTreeMap<UserId, ParticipantRegistrationData>,
+        users: Vec<UserId>,
+        subset_id: Uuid,
+    }
+
+    impl TestFixture {
+        fn new(two_enclaves: bool) -> Self {
+            let session_id = SessionId::new_v7();
+            let u1 = UserId::new_v7();
+            let u2 = UserId::new_v7();
+            let u3 = UserId::new_v7();
+            let users = if two_enclaves {
+                vec![u1.clone(), u2.clone(), u3.clone()]
+            } else {
+                vec![u1.clone(), u2.clone()]
+            };
+
+            let (auth_bytes, _, auth_pk) = keypair(10);
+            let authority = AuthorizationCredentials::from_secret(&auth_bytes).unwrap();
+            let reply_key = AuthorizationCredentials::from_secret(&[11; 32]).unwrap();
+            let credentials = SessionCredentials::from_session_secret(&[12; 32]).unwrap();
+
+            let mut slot_secrets = BTreeMap::new();
+            let mut participant_verifiers = BTreeMap::new();
+            for (idx, user) in users.iter().enumerate() {
+                let (sk_bytes, _, pk) = keypair(20 + idx as u8);
+                slot_secrets.insert(user.clone(), sk_bytes);
+                participant_verifiers.insert(user.clone(), pk);
+            }
+
+            let subset_id = Uuid::now_v7();
+            let subset_def = SubsetDefinition {
+                subset_id,
+                participants: vec![u1.clone(), u2.clone()],
+            };
+            let encrypted_tweak = credentials
+                .encrypt(
+                    &serde_json::to_vec(&TaprootTweak::None).unwrap(),
+                    "taproot_tweak",
+                )
+                .unwrap();
+
+            let manifest_body = SessionAuthorizationManifest {
+                keygen_session_id: session_id.clone(),
+                coordinator_user_id: u1.clone(),
+                creator_pubkey: auth_pk.clone(),
+                signing_pubkey: auth_pk,
+                session_public_key: credentials.public_key_bytes(),
+                participant_verifiers,
+                timeout_secs: 300,
+                max_signing_sessions: Some(10),
+                encrypted_taproot_tweak: encrypted_tweak,
+                subset_definitions: vec![subset_def],
+                deposit_scope: None,
+            };
+            let manifest = SignedSessionManifest::sign(manifest_body, &auth_bytes).unwrap();
+
+            let e1 = EnclaveId::new(1);
+            let e2 = EnclaveId::new(2);
+            let (e1_bytes, e1_sk, e1_pk) = keypair(40);
+            let mut enclave_keys = BTreeMap::new();
+            enclave_keys.insert(e1, (e1_bytes, e1_sk, e1_pk.clone(), 2));
+            let mut recipient_public_keys = BTreeMap::from([(e1, e1_pk)]);
+            let mut expected_epochs = BTreeMap::from([(e1, 2u64)]);
+            let mut user_enclave_assignments = BTreeMap::from([(u1.clone(), e1), (u2.clone(), e1)]);
+
+            if two_enclaves {
+                let (e2_bytes, e2_sk, e2_pk) = keypair(41);
+                enclave_keys.insert(e2, (e2_bytes, e2_sk, e2_pk.clone(), 3));
+                recipient_public_keys.insert(e2, e2_pk);
+                expected_epochs.insert(e2, 3);
+                user_enclave_assignments.insert(u3.clone(), e2);
+            }
+
+            let recipients = EnclaveRecipientAuthorization::sign(
+                &manifest,
+                user_enclave_assignments.clone(),
+                recipient_public_keys,
+                &auth_bytes,
+            )
+            .unwrap();
+
+            let manifest_hash = manifest.digest().unwrap();
+            let mut registrations = BTreeMap::new();
+            for (idx, user) in users.iter().enumerate() {
+                let (_, _, user_pk) = keypair(60 + idx as u8);
+                let (_, _, auth_pub) = keypair(70 + idx as u8);
+                let assigned = user_enclave_assignments[user];
+                let epoch = expected_epochs[&assigned];
+                let ciphertext = hex::encode([0xAA + idx as u8; 32]);
+                let ctx = RegistrationContext {
+                    keygen_session_id: session_id.clone(),
+                    manifest_hash: manifest_hash.clone(),
+                    user_id: user.clone(),
+                    enclave_id: assigned,
+                    enclave_key_epoch: epoch,
+                    public_key: user_pk,
+                    auth_pubkey: auth_pub.clone(),
+                    require_signing_approval: false,
+                };
+                let reg_auth =
+                    RegistrationAuthorization::sign(&slot_secrets[user], ctx, &ciphertext).unwrap();
+                registrations.insert(
+                    user.clone(),
+                    ParticipantRegistrationData {
+                        user_id: user.clone(),
+                        registration_authorization: reg_auth,
+                        enclave_encrypted_data: ciphertext,
+                        auth_pubkey: auth_pub,
+                        require_signing_approval: false,
+                    },
+                );
+            }
+
+            Self {
+                manifest,
+                recipients,
+                expected_epochs,
+                credentials,
+                authority,
+                reply_key,
+                enclave_keys,
+                registrations,
+                users,
+                subset_id,
+            }
+        }
+
+        fn make_session<'a>(
+            &'a self,
+            client: &'a KeyMeldClient,
+            journal: &'a mut ConfidentialJournal,
+            checkpoint: &'a dyn ConfidentialCheckpoint,
+        ) -> ConfidentialSession<'a> {
+            let enclaves = self
+                .enclave_keys
+                .iter()
+                .map(|(&id, (_, _, pk, epoch))| {
+                    (
+                        id,
+                        PinnedEnclave::dangerous_unattested(id, pk.clone(), *epoch).unwrap(),
+                    )
+                })
+                .collect();
+            ConfidentialSession {
+                transport: ConfidentialTransport::new(client),
+                manifest: &self.manifest,
+                recipients: &self.recipients,
+                credentials: &self.credentials,
+                authority: &self.authority,
+                reply_key: &self.reply_key,
+                enclaves,
+                journal,
+                checkpoint,
+            }
+        }
+
+        fn valid_aggregate_response(
+            &self,
+            signer_enclave: EnclaveId,
+        ) -> AggregatePublicKeyResponse {
+            let mut participants = BTreeMap::new();
+            let mut regs = BTreeMap::new();
+            for (user, reg) in &self.registrations {
+                participants.insert(
+                    user.clone(),
+                    reg.registration_authorization.context.public_key.clone(),
+                );
+                regs.insert(user.clone(), reg.registration_authorization.clone());
+            }
+            let agg_for = |pks: Vec<&Vec<u8>>| -> Vec<u8> {
+                let mut parsed: Vec<PublicKey> = pks
+                    .into_iter()
+                    .map(|k| PublicKey::from_slice(k).unwrap())
+                    .collect();
+                parsed.sort_by_key(|k| k.serialize());
+                let ctx = KeyAggContext::new(parsed).unwrap();
+                let pk: PublicKey = ctx.aggregated_pubkey();
+                pk.serialize().to_vec()
+            };
+            let aggregate_public_key = agg_for(participants.values().collect());
+            let subset_agg = agg_for(vec![
+                &participants[&self.users[0]],
+                &participants[&self.users[1]],
+            ]);
+            let roster = ParticipantRoster {
+                keygen_session_id: self.manifest.manifest.keygen_session_id.clone(),
+                manifest_hash: self.manifest.digest().unwrap(),
+                participants,
+                registrations: regs,
+                aggregate_public_key: aggregate_public_key.clone(),
+                subset_aggregate_keys: BTreeMap::from([(self.subset_id, subset_agg.clone())]),
+                subset_definitions: self.manifest.manifest.subset_definitions.clone(),
+                taproot_tweak: TaprootTweak::None,
+            };
+            let (enclave_sk_bytes, _, _, _) = &self.enclave_keys[&signer_enclave];
+            let signed_roster = SignedRoster::sign(roster, enclave_sk_bytes).unwrap();
+            let encrypted_roster = self
+                .credentials
+                .encrypt(&serde_json::to_vec(&signed_roster).unwrap(), ROSTER_CONTEXT)
+                .unwrap();
+            let encrypted_aggregate_public_key = self
+                .credentials
+                .encrypt(&aggregate_public_key, "aggregate_public_key")
+                .unwrap();
+            let encrypted_subset = self
+                .credentials
+                .encrypt(&subset_agg, SUBSET_AGGREGATE_CONTEXT)
+                .unwrap();
+            AggregatePublicKeyResponse {
+                keygen_session_id: self.manifest.manifest.keygen_session_id.clone(),
+                encrypted_roster,
+                encrypted_aggregate_public_key,
+                participant_count: self.registrations.len(),
+                encrypted_subset_aggregates: BTreeMap::from([(self.subset_id, encrypted_subset)]),
+            }
+        }
+
+        async fn mock_confidential(
+            &self,
+            server: &mut mockito::ServerGuard,
+            handler: impl Fn(&ConfidentialRequest) -> EnclaveOutcome + Send + Sync + 'static,
+        ) -> mockito::Mock {
+            let keys: BTreeMap<EnclaveId, ([u8; 32], SecretKey, u64)> = self
+                .enclave_keys
+                .iter()
+                .map(|(&id, (b, sk, _, ep))| (id, (*b, *sk, *ep)))
+                .collect();
+            server
+                .mock("POST", "/api/v1/confidential")
+                .expect_at_least(1)
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body_from_request(move |req| {
+                    let envelope: EnclaveEnvelope =
+                        serde_json::from_slice(req.body().unwrap()).unwrap();
+                    let (sk_bytes, sk, epoch) = &keys[&envelope.destination_enclave];
+                    let decrypted = ConfidentialRequest::decrypt(&envelope, sk, *epoch).unwrap();
+                    let response_outcome = handler(&decrypted);
+                    let outcome = Outcome::new(decrypted.command.clone(), response_outcome);
+                    let reply =
+                        ConfidentialResponse::encrypt(&decrypted, outcome, sk_bytes).unwrap();
+                    serde_json::to_vec(&reply).unwrap()
+                })
+                .create_async()
+                .await
+        }
+    }
+
+    #[test]
+    fn journal_and_session_rejection_and_abort_queries() {
+        let fixture = TestFixture::new(false);
+        let client = KeyMeldClient::builder("http://127.0.0.1", fixture.users[0].clone())
+            .dangerous_trust_unattested_enclaves()
+            .build()
+            .unwrap();
+        let mut journal = ConfidentialJournal::default();
+        let aborted = SessionId::new_v7();
+        let active = SessionId::new_v7();
+        journal.aborted_signing_sessions.insert(aborted.clone());
+
+        assert!(journal.is_signing_aborted(&aborted));
+        assert!(!journal.is_signing_aborted(&active));
+        assert!(!journal.command_was_rejected("ping", EnclaveId::new(1)));
+
+        {
+            let mut session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+            let key = session
+                .record_command("ping", EnclaveId::new(1), &(), || {
+                    Ok(EnclaveCommand::System(SystemCommand::Ping))
+                })
+                .unwrap();
+            let entry = session.journal.commands.get_mut(&key).unwrap();
+            let ok_outcome = Outcome::new(
+                entry.request.request().command.clone(),
+                EnclaveOutcome::System(SystemOutcome::Pong),
+            );
+            JournalEntry::record_outcome(entry, &ok_outcome);
+
+            assert!(!session.command_was_rejected("ping", EnclaveId::new(1)));
+            assert!(session.is_signing_aborted(&aborted));
+            assert!(!session.is_signing_aborted(&active));
+        }
+
+        assert!(!journal.command_was_rejected("ping", EnclaveId::new(1)));
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_each_credential_and_attestation_mismatch() {
+        let fixture = TestFixture::new(false);
+        let mut server = mockito::Server::new_async().await;
+        let e1 = EnclaveId::new(1);
+        let (_, _, ref e1_pk, e1_epoch) = fixture.enclave_keys[&e1];
+
+        let client = KeyMeldClient::builder(&server.url(), fixture.users[0].clone())
+            .dangerous_trust_unattested_enclaves()
+            .build()
+            .unwrap();
+
+        // 1. signing_pubkey != creator_pubkey (authority matches creator_pubkey)
+        {
+            let (_, _, other_signing_pk) = keypair(90);
+            let mut m = fixture.manifest.manifest.clone();
+            m.signing_pubkey = other_signing_pk;
+            let signed =
+                SignedSessionManifest::sign(m, &fixture.authority.export_secret()).unwrap();
+            let recipients = EnclaveRecipientAuthorization::sign(
+                &signed,
+                fixture.recipients.user_enclave_assignments.clone(),
+                fixture.recipients.recipient_public_keys.clone(),
+                &fixture.authority.export_secret(),
+            )
+            .unwrap();
+            let mut journal = ConfidentialJournal::default();
+            assert!(ConfidentialSession::connect(
+                &client,
+                &signed,
+                &recipients,
+                &fixture.expected_epochs,
+                &fixture.credentials,
+                &fixture.authority,
+                &fixture.reply_key,
+                &mut journal,
+                &NoopCheckpoint,
+            )
+            .await
+            .is_err());
+        }
+
+        // 2. credentials != manifest.session_public_key
+        {
+            let wrong_creds = SessionCredentials::from_session_secret(&[99; 32]).unwrap();
+            let mut journal = ConfidentialJournal::default();
+            assert!(ConfidentialSession::connect(
+                &client,
+                &fixture.manifest,
+                &fixture.recipients,
+                &fixture.expected_epochs,
+                &wrong_creds,
+                &fixture.authority,
+                &fixture.reply_key,
+                &mut journal,
+                &NoopCheckpoint,
+            )
+            .await
+            .is_err());
+        }
+
+        // 3. expected_epochs key set != recipients.recipient_public_keys key set
+        {
+            let wrong_epochs = BTreeMap::from([(e1, e1_epoch), (EnclaveId::new(9), 1)]);
+            let mut journal = ConfidentialJournal::default();
+            assert!(ConfidentialSession::connect(
+                &client,
+                &fixture.manifest,
+                &fixture.recipients,
+                &wrong_epochs,
+                &fixture.credentials,
+                &fixture.authority,
+                &fixture.reply_key,
+                &mut journal,
+                &NoopCheckpoint,
+            )
+            .await
+            .is_err());
+        }
+
+        // 4. Attested enclave returns wrong public key with matching epoch
+        {
+            let (_, _, wrong_pk) = keypair(91);
+            let _m = server
+                .mock("GET", "/api/v1/enclaves/1/public-key")
+                .match_query(mockito::Matcher::Any)
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(
+                    serde_json::to_vec(&crate::types::EnclavePublicKeyResponse {
+                        enclave_id: 1,
+                        public_key: hex::encode(wrong_pk),
+                        attestation_document: String::new(),
+                        pcr_measurements: Default::default(),
+                        timestamp: 0,
+                        healthy: true,
+                        key_epoch: e1_epoch,
+                    })
+                    .unwrap(),
+                )
+                .create_async()
+                .await;
+            let mut journal = ConfidentialJournal::default();
+            assert!(ConfidentialSession::connect(
+                &client,
+                &fixture.manifest,
+                &fixture.recipients,
+                &fixture.expected_epochs,
+                &fixture.credentials,
+                &fixture.authority,
+                &fixture.reply_key,
+                &mut journal,
+                &NoopCheckpoint,
+            )
+            .await
+            .is_err());
+        }
+
+        // 5. Attested enclave returns matching public key with wrong epoch
+        {
+            let _m = server
+                .mock("GET", "/api/v1/enclaves/1/public-key")
+                .match_query(mockito::Matcher::Any)
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(
+                    serde_json::to_vec(&crate::types::EnclavePublicKeyResponse {
+                        enclave_id: 1,
+                        public_key: hex::encode(e1_pk),
+                        attestation_document: String::new(),
+                        pcr_measurements: Default::default(),
+                        timestamp: 0,
+                        healthy: true,
+                        key_epoch: e1_epoch + 1,
+                    })
+                    .unwrap(),
+                )
+                .create_async()
+                .await;
+            let mut journal = ConfidentialJournal::default();
+            assert!(ConfidentialSession::connect(
+                &client,
+                &fixture.manifest,
+                &fixture.recipients,
+                &fixture.expected_epochs,
+                &fixture.credentials,
+                &fixture.authority,
+                &fixture.reply_key,
+                &mut journal,
+                &NoopCheckpoint,
+            )
+            .await
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn record_command_enforces_stage_length_bounds() {
+        let fixture = TestFixture::new(false);
+        let client = KeyMeldClient::builder("http://127.0.0.1", fixture.users[0].clone())
+            .dangerous_trust_unattested_enclaves()
+            .build()
+            .unwrap();
+        let mut journal = ConfidentialJournal::default();
+        let mut session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+        let e1 = EnclaveId::new(1);
+
+        assert!(session
+            .record_command("", e1, &(), || Ok(EnclaveCommand::System(
+                SystemCommand::Ping
+            )))
+            .is_err());
+        let max_stage = "a".repeat(256);
+        session
+            .record_command(&max_stage, e1, &(), || {
+                Ok(EnclaveCommand::System(SystemCommand::Ping))
+            })
+            .unwrap();
+        let over_stage = "a".repeat(257);
+        assert!(session
+            .record_command(&over_stage, e1, &(), || {
+                Ok(EnclaveCommand::System(SystemCommand::Ping))
+            })
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn registration_enclave_and_validate_registration_reject_each_mismatch() {
+        let fixture = TestFixture::new(false);
+        let mut server = mockito::Server::new_async().await;
+        let client = KeyMeldClient::builder(&server.url(), fixture.users[0].clone())
+            .dangerous_trust_unattested_enclaves()
+            .build()
+            .unwrap();
+
+        let base_reg = fixture.registrations[&fixture.users[0]].clone();
+
+        // registration_enclave checks every single context field independently
+        {
+            let mut journal = ConfidentialJournal::default();
+            let session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+            assert_eq!(
+                session.registration_enclave(&base_reg).unwrap(),
+                EnclaveId::new(1)
+            );
+
+            let mut wrong_user = base_reg.clone();
+            wrong_user.registration_authorization.context.user_id = UserId::new_v7();
+            assert!(session.registration_enclave(&wrong_user).is_err());
+
+            let mut wrong_enclave = base_reg.clone();
+            wrong_enclave.registration_authorization.context.enclave_id = EnclaveId::new(99);
+            assert!(session.registration_enclave(&wrong_enclave).is_err());
+
+            let mut wrong_epoch = base_reg.clone();
+            wrong_epoch
+                .registration_authorization
+                .context
+                .enclave_key_epoch = 999;
+            assert!(session.registration_enclave(&wrong_epoch).is_err());
+
+            let mut wrong_auth = base_reg.clone();
+            wrong_auth.registration_authorization.context.auth_pubkey = vec![0xFF; 33];
+            assert!(session.registration_enclave(&wrong_auth).is_err());
+
+            let mut wrong_approval = base_reg.clone();
+            wrong_approval
+                .registration_authorization
+                .context
+                .require_signing_approval = !base_reg.require_signing_approval;
+            assert!(session.registration_enclave(&wrong_approval).is_err());
+        }
+
+        // validate_registration rejects mismatched auth_pubkey even when public_key matches
+        {
+            let expected_pk = base_reg
+                .registration_authorization
+                .context
+                .public_key
+                .clone();
+            let _mock = fixture
+                .mock_confidential(&mut server, move |_| {
+                    EnclaveOutcome::System(SystemOutcome::RegistrationValidated(
+                        RegistrationValidatedResponse {
+                            public_key: expected_pk.clone(),
+                            auth_pubkey: vec![0xEE; 33],
+                        },
+                    ))
+                })
+                .await;
+            let mut journal = ConfidentialJournal::default();
+            let mut session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+            assert!(session.validate_registration(&base_reg).await.is_err());
+        }
+
+        // validate_registration rejects mismatched public_key even when auth_pubkey matches
+        {
+            let expected_auth = base_reg.auth_pubkey.clone();
+            let _mock = fixture
+                .mock_confidential(&mut server, move |_| {
+                    EnclaveOutcome::System(SystemOutcome::RegistrationValidated(
+                        RegistrationValidatedResponse {
+                            public_key: vec![0xDD; 33],
+                            auth_pubkey: expected_auth.clone(),
+                        },
+                    ))
+                })
+                .await;
+            let mut journal = ConfidentialJournal::default();
+            let mut session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+            assert!(session.validate_registration(&base_reg).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_keygen_handles_fresh_journal_and_requires_distribute_for_multi_enclave() {
+        // 1. Single-enclave fresh journal (restorable == false, missing non-empty):
+        //    falls through to complete_keygen and succeeds.
+        {
+            let fixture = TestFixture::new(false);
+            let mut server = mockito::Server::new_async().await;
+            let client = KeyMeldClient::builder(&server.url(), fixture.users[0].clone())
+                .dangerous_trust_unattested_enclaves()
+                .build()
+                .unwrap();
+            let users = fixture.users.clone();
+            let agg_resp = fixture.valid_aggregate_response(EnclaveId::new(1));
+            let _mock = fixture
+                .mock_confidential(&mut server, move |req| match &req.command.command {
+                    EnclaveCommand::System(SystemCommand::CheckKeygenSession { .. }) => {
+                        EnclaveOutcome::System(SystemOutcome::KeygenSessionPresent(false))
+                    }
+                    EnclaveCommand::Musig(MusigCommand::Keygen(KeygenCommand::InitSession(_))) => {
+                        EnclaveOutcome::Musig(MusigOutcome::Keygen(KeygenOutcome::Success))
+                    }
+                    EnclaveCommand::Musig(MusigCommand::Keygen(
+                        KeygenCommand::AddParticipantsBatch(_),
+                    )) => EnclaveOutcome::Musig(MusigOutcome::Keygen(
+                        KeygenOutcome::ParticipantsAddedBatch(ParticipantsAddedBatchResponse {
+                            participants: users.clone(),
+                            encrypted_public_keys: users
+                                .iter()
+                                .map(|u| (u.clone(), vec![]))
+                                .collect(),
+                        }),
+                    )),
+                    EnclaveCommand::Musig(MusigCommand::Keygen(
+                        KeygenCommand::GetAggregatePublicKey(_),
+                    )) => EnclaveOutcome::Musig(MusigOutcome::Keygen(
+                        KeygenOutcome::AggregatePublicKey(agg_resp.clone()),
+                    )),
+                    other => panic!("unexpected command: {other:?}"),
+                })
+                .await;
+            let mut journal = ConfidentialJournal::default();
+            let mut session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+            session
+                .restore_keygen(&fixture.registrations)
+                .await
+                .unwrap();
+        }
+
+        // 2. Two-enclave journal with init+register recorded but missing distribute:
+        //    must error with "Missing original keygen restoration request".
+        {
+            let fixture = TestFixture::new(true);
+            let mut server = mockito::Server::new_async().await;
+            let client = KeyMeldClient::builder(&server.url(), fixture.users[0].clone())
+                .dangerous_trust_unattested_enclaves()
+                .build()
+                .unwrap();
+            let _mock = fixture
+                .mock_confidential(&mut server, |req| match &req.command.command {
+                    EnclaveCommand::System(SystemCommand::CheckKeygenSession { .. }) => {
+                        let present = req.header.destination_enclave == EnclaveId::new(2);
+                        EnclaveOutcome::System(SystemOutcome::KeygenSessionPresent(present))
+                    }
+                    EnclaveCommand::System(SystemCommand::Ping) => {
+                        EnclaveOutcome::System(SystemOutcome::Pong)
+                    }
+                    other => panic!("unexpected command when distribute is missing: {other:?}"),
+                })
+                .await;
+            let mut journal = ConfidentialJournal::default();
+            let mut session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+            session
+                .record_command("keygen/init", EnclaveId::new(1), &(), || {
+                    Ok(EnclaveCommand::System(SystemCommand::Ping))
+                })
+                .unwrap();
+            session
+                .record_command("keygen/register", EnclaveId::new(1), &(), || {
+                    Ok(EnclaveCommand::System(SystemCommand::Ping))
+                })
+                .unwrap();
+            let err = session
+                .restore_keygen(&fixture.registrations)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Missing original keygen restoration request"),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn init_keygen_checks_session_id_and_accepts_success() {
+        let fixture = TestFixture::new(false);
+        let mut server = mockito::Server::new_async().await;
+        let client = KeyMeldClient::builder(&server.url(), fixture.users[0].clone())
+            .dangerous_trust_unattested_enclaves()
+            .build()
+            .unwrap();
+
+        // Wrong session id in KeygenInitialized must be rejected
+        {
+            let _mock = fixture
+                .mock_confidential(&mut server, |_| {
+                    EnclaveOutcome::Musig(MusigOutcome::Keygen(KeygenOutcome::KeygenInitialized(
+                        KeygenInitializedResponse {
+                            keygen_session_id: SessionId::new_v7(),
+                            encrypted_session_secrets: vec![],
+                        },
+                    )))
+                })
+                .await;
+            let mut journal = ConfidentialJournal::default();
+            let mut session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+            assert!(session.init_keygen(EnclaveId::new(1)).await.is_err());
+        }
+
+        // KeygenOutcome::Success must be accepted
+        {
+            let _mock = fixture
+                .mock_confidential(&mut server, |_| {
+                    EnclaveOutcome::Musig(MusigOutcome::Keygen(KeygenOutcome::Success))
+                })
+                .await;
+            let mut journal = ConfidentialJournal::default();
+            let mut session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+            session.init_keygen(EnclaveId::new(1)).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn register_participants_rejects_each_malformed_response() {
+        let fixture = TestFixture::new(true);
+        let u1 = fixture.users[0].clone();
+        let u2 = fixture.users[1].clone();
+        let u3 = fixture.users[2].clone();
+        let e1 = EnclaveId::new(1);
+        let e2 = EnclaveId::new(2);
+        let local = vec![
+            fixture.registrations[&u1].clone(),
+            fixture.registrations[&u2].clone(),
+        ];
+
+        let peer_key = |target: EnclaveId| EncryptedParticipantPublicKey {
+            target_enclave_id: target,
+            encrypted_public_key: "deadbeef".into(),
+        };
+
+        let cases = vec![
+            // Same len as expected, wrong participant set
+            ParticipantsAddedBatchResponse {
+                participants: vec![u1.clone(), u1.clone()],
+                encrypted_public_keys: vec![
+                    (u1.clone(), vec![peer_key(e2)]),
+                    (u2.clone(), vec![peer_key(e2)]),
+                ],
+            },
+            // Exact participants, wrong encrypted_public_keys len
+            ParticipantsAddedBatchResponse {
+                participants: vec![u1.clone(), u2.clone()],
+                encrypted_public_keys: vec![(u1.clone(), vec![peer_key(e2)])],
+            },
+            // Duplicate user inside encrypted_public_keys (both in expected)
+            ParticipantsAddedBatchResponse {
+                participants: vec![u1.clone(), u2.clone()],
+                encrypted_public_keys: vec![
+                    (u1.clone(), vec![peer_key(e2)]),
+                    (u1.clone(), vec![peer_key(e2)]),
+                ],
+            },
+            // Foreign user inside encrypted_public_keys (no duplicates)
+            ParticipantsAddedBatchResponse {
+                participants: vec![u1.clone(), u2.clone()],
+                encrypted_public_keys: vec![
+                    (u3.clone(), vec![peer_key(e2)]),
+                    (u2.clone(), vec![peer_key(e2)]),
+                ],
+            },
+            // Self-targeted destination (known enclave, equals enclave_id)
+            ParticipantsAddedBatchResponse {
+                participants: vec![u1.clone(), u2.clone()],
+                encrypted_public_keys: vec![
+                    (u1.clone(), vec![peer_key(e1)]),
+                    (u2.clone(), vec![peer_key(e2)]),
+                ],
+            },
+            // Unknown destination (not in self.enclaves, != enclave_id)
+            ParticipantsAddedBatchResponse {
+                participants: vec![u1.clone(), u2.clone()],
+                encrypted_public_keys: vec![
+                    (u1.clone(), vec![peer_key(EnclaveId::new(99))]),
+                    (u2.clone(), vec![peer_key(e2)]),
+                ],
+            },
+        ];
+
+        for bad_response in cases {
+            let mut server = mockito::Server::new_async().await;
+            let client = KeyMeldClient::builder(&server.url(), u1.clone())
+                .dangerous_trust_unattested_enclaves()
+                .build()
+                .unwrap();
+            let resp = bad_response.clone();
+            let _mock = fixture
+                .mock_confidential(&mut server, move |_| {
+                    EnclaveOutcome::Musig(MusigOutcome::Keygen(
+                        KeygenOutcome::ParticipantsAddedBatch(resp.clone()),
+                    ))
+                })
+                .await;
+            let mut journal = ConfidentialJournal::default();
+            let mut session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+            assert!(session.register_participants(e1, &local).await.is_err());
+        }
+    }
+
+    #[test]
+    fn verify_roster_from_checks_every_field_and_subset_aggregate() {
+        let fixture = TestFixture::new(false);
+        let client = KeyMeldClient::builder("http://127.0.0.1", fixture.users[0].clone())
+            .dangerous_trust_unattested_enclaves()
+            .build()
+            .unwrap();
+        let mut journal = ConfidentialJournal::default();
+        let session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+        let e1 = EnclaveId::new(1);
+        let valid = fixture.valid_aggregate_response(e1);
+
+        session
+            .verify_roster_from(e1, valid.clone(), &fixture.registrations)
+            .unwrap();
+
+        let mut bad_session = valid.clone();
+        bad_session.keygen_session_id = SessionId::new_v7();
+        assert!(session
+            .verify_roster_from(e1, bad_session, &fixture.registrations)
+            .is_err());
+
+        let mut bad_count = valid.clone();
+        bad_count.participant_count += 1;
+        assert!(session
+            .verify_roster_from(e1, bad_count, &fixture.registrations)
+            .is_err());
+
+        let mut bad_agg = valid.clone();
+        bad_agg.encrypted_aggregate_public_key = fixture
+            .credentials
+            .encrypt(&[9u8; 33], "aggregate_public_key")
+            .unwrap();
+        assert!(session
+            .verify_roster_from(e1, bad_agg, &fixture.registrations)
+            .is_err());
+
+        let mut extra_subset = valid.clone();
+        extra_subset.encrypted_subset_aggregates.insert(
+            Uuid::now_v7(),
+            fixture
+                .credentials
+                .encrypt(&[8u8; 33], SUBSET_AGGREGATE_CONTEXT)
+                .unwrap(),
+        );
+        assert!(session
+            .verify_roster_from(e1, extra_subset, &fixture.registrations)
+            .is_err());
+
+        let mut bad_subset_val = valid;
+        bad_subset_val.encrypted_subset_aggregates.insert(
+            fixture.subset_id,
+            fixture
+                .credentials
+                .encrypt(&[7u8; 33], SUBSET_AGGREGATE_CONTEXT)
+                .unwrap(),
+        );
+        assert!(session
+            .verify_roster_from(e1, bad_subset_val, &fixture.registrations)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn prepare_signing_batch_enforces_size_ids_and_subset_tweaks() {
+        let fixture = TestFixture::new(false);
+        let client = KeyMeldClient::builder("http://127.0.0.1", fixture.users[0].clone())
+            .dangerous_trust_unattested_enclaves()
+            .build()
+            .unwrap();
+        let mut journal = ConfidentialJournal::default();
+        let mut session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+        let signing_id = SessionId::new_v7();
+
+        // Empty batch rejected
+        assert!(session
+            .prepare_signing_batch(&signing_id, &[])
+            .await
+            .is_err());
+
+        // Exact MAX_BATCH_ITEMS accepted
+        let max_items: Vec<BatchSigningItem> = (0..keymeld_core::escrow::MAX_BATCH_ITEMS)
+            .map(|_| BatchSigningItem::new([1; 32]))
+            .collect();
+        let prepared = session
+            .prepare_signing_batch(&SessionId::new_v7(), &max_items)
+            .await
+            .unwrap();
+        assert_eq!(prepared.len(), keymeld_core::escrow::MAX_BATCH_ITEMS);
+
+        // MAX_BATCH_ITEMS + 1 rejected
+        let mut over_max = max_items;
+        over_max.push(BatchSigningItem::new([1; 32]));
+        assert!(session
+            .prepare_signing_batch(&SessionId::new_v7(), &over_max)
+            .await
+            .is_err());
+
+        // Duplicate item IDs rejected
+        let item = BatchSigningItem::new([2; 32]);
+        assert!(session
+            .prepare_signing_batch(&SessionId::new_v7(), &[item.clone(), item])
+            .await
+            .is_err());
+
+        // Nil item ID rejected
+        let nil_item = BatchSigningItem::new([3; 32]).with_id(Uuid::nil());
+        assert!(session
+            .prepare_signing_batch(&SessionId::new_v7(), &[nil_item])
+            .await
+            .is_err());
+
+        // Nil signing session ID rejected
+        let nil_session = SessionId::parse(Uuid::nil().to_string()).unwrap();
+        assert!(session
+            .prepare_signing_batch(&nil_session, &[BatchSigningItem::new([4; 32])])
+            .await
+            .is_err());
+
+        // Authorized subset with matching tweak accepted
+        let valid_subset_item = BatchSigningItem::new([5; 32]).with_subset(fixture.subset_id);
+        session
+            .prepare_signing_batch(&SessionId::new_v7(), &[valid_subset_item])
+            .await
+            .unwrap();
+
+        // Unknown subset with matching tweak rejected
+        let unknown_subset_item = BatchSigningItem::new([6; 32]).with_subset(Uuid::now_v7());
+        assert!(session
+            .prepare_signing_batch(&SessionId::new_v7(), &[unknown_subset_item])
+            .await
+            .is_err());
+
+        // Authorized subset with different tweak rejected
+        let wrong_tweak_item = BatchSigningItem::new([7; 32])
+            .with_subset(fixture.subset_id)
+            .with_tweak(TaprootTweak::PlainTweak { tweak: [9; 32] });
+        assert!(session
+            .prepare_signing_batch(&SessionId::new_v7(), &[wrong_tweak_item])
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn decrypt_batch_results_roundtrips_and_rejects_duplicates() {
+        let fixture = TestFixture::new(false);
+        let client = KeyMeldClient::builder("http://127.0.0.1", fixture.users[0].clone())
+            .dangerous_trust_unattested_enclaves()
+            .build()
+            .unwrap();
+        let mut journal = ConfidentialJournal::default();
+        let session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+
+        let item_id = Uuid::now_v7();
+        let sig_bytes = vec![0x5Au8; 64];
+        let enc_sig = fixture
+            .credentials
+            .encrypt(&sig_bytes, "signature")
+            .unwrap();
+        let result = EnclaveBatchResult {
+            batch_item_id: item_id,
+            encrypted_final_signature: Some(enc_sig),
+            encrypted_adaptor_signatures: None,
+            error: None,
+        };
+
+        let via_fn =
+            decrypt_batch_results(&fixture.credentials, std::slice::from_ref(&result)).unwrap();
+        assert_eq!(via_fn.len(), 1);
+        assert_eq!(via_fn[0].batch_item_id, item_id);
+        assert_eq!(via_fn[0].signature.as_deref(), Some(sig_bytes.as_slice()));
+
+        let via_session = session
+            .decrypt_batch_results(std::slice::from_ref(&result))
+            .unwrap();
+        assert_eq!(via_session.len(), 1);
+        assert_eq!(
+            via_session[0].signature.as_deref(),
+            Some(sig_bytes.as_slice())
+        );
+
+        // Duplicate batch_item_id rejected
+        assert!(decrypt_batch_results(&fixture.credentials, &[result.clone(), result]).is_err());
+    }
+
+    #[tokio::test]
+    async fn collect_peer_values_and_sign_prepared_batch_validate_responses() {
+        let fixture = TestFixture::new(false);
+        let u1 = fixture.users[0].clone();
+        let u2 = fixture.users[1].clone();
+
+        // collect_peer_values checks both length and participant set
+        let mut out = BTreeMap::new();
+        collect_peer_values(
+            &[u1.clone(), u2.clone()],
+            vec![(u1.clone(), "a".into()), (u2.clone(), "b".into())],
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 2);
+
+        assert!(collect_peer_values(
+            &[u1.clone(), u2.clone()],
+            vec![(u1.clone(), "a".into())],
+            &mut BTreeMap::new(),
+        )
+        .is_err());
+        assert!(collect_peer_values(
+            &[u1.clone(), u2.clone()],
+            vec![(u1.clone(), "a".into()), (u1.clone(), "b".into())],
+            &mut BTreeMap::new(),
+        )
+        .is_err());
+
+        // Helper to run sign_prepared_batch against a custom mock responder
+        type FinalResponseBuilder =
+            Box<dyn Fn(&SessionId, &SessionId, Uuid) -> FinalSignatureResponse + Send + Sync>;
+        let run_sign = |nonce_keygen_override: Option<SessionId>,
+                        nonce_signing_override: Option<SessionId>,
+                        final_override: Option<FinalResponseBuilder>| {
+            let fixture = TestFixture::new(false);
+            async move {
+                let mut server = mockito::Server::new_async().await;
+                let client = KeyMeldClient::builder(&server.url(), fixture.users[0].clone())
+                    .dangerous_trust_unattested_enclaves()
+                    .build()
+                    .unwrap();
+                let signing_id = SessionId::new_v7();
+                let keygen_id = fixture.manifest.manifest.keygen_session_id.clone();
+                let batch_item = BatchSigningItem::new([0x33; 32]);
+                let batch_item_id = batch_item.id();
+                let users = fixture.users.clone();
+                let signing_id_for_mock = signing_id.clone();
+                let keygen_id_for_mock = keygen_id.clone();
+
+                let _mock = fixture
+                    .mock_confidential(&mut server, move |req| match &req.command.command {
+                        EnclaveCommand::Musig(MusigCommand::Signing(
+                            SigningCommand::InitSession(_),
+                        )) => EnclaveOutcome::Musig(MusigOutcome::Signing(SigningOutcome::Nonces(
+                            NoncesResponse {
+                                signing_session_id: nonce_signing_override
+                                    .clone()
+                                    .unwrap_or_else(|| signing_id_for_mock.clone()),
+                                keygen_session_id: nonce_keygen_override
+                                    .clone()
+                                    .unwrap_or_else(|| keygen_id_for_mock.clone()),
+                                nonces: users.iter().map(|u| (u.clone(), "aa".into())).collect(),
+                            },
+                        ))),
+                        EnclaveCommand::Musig(MusigCommand::Signing(
+                            SigningCommand::DistributeNonces(_),
+                        )) => EnclaveOutcome::Musig(MusigOutcome::Signing(
+                            SigningOutcome::PartialSignature(PartialSignatureResponse {
+                                partial_signatures: users
+                                    .iter()
+                                    .map(|u| (u.clone(), "bb".into()))
+                                    .collect(),
+                            }),
+                        )),
+                        EnclaveCommand::Musig(MusigCommand::Signing(
+                            SigningCommand::FinalizeSignature(_),
+                        )) => {
+                            let resp = match &final_override {
+                                Some(f) => {
+                                    f(&signing_id_for_mock, &keygen_id_for_mock, batch_item_id)
+                                }
+                                None => FinalSignatureResponse {
+                                    signing_session_id: signing_id_for_mock.clone(),
+                                    keygen_session_id: keygen_id_for_mock.clone(),
+                                    participant_count: users.len(),
+                                    batch_results: vec![EnclaveBatchResult {
+                                        batch_item_id,
+                                        encrypted_final_signature: Some("cc".into()),
+                                        encrypted_adaptor_signatures: None,
+                                        error: None,
+                                    }],
+                                },
+                            };
+                            EnclaveOutcome::Musig(MusigOutcome::Signing(
+                                SigningOutcome::FinalSignature(resp),
+                            ))
+                        }
+                        other => panic!("unexpected signing command: {other:?}"),
+                    })
+                    .await;
+
+                let mut journal = ConfidentialJournal::default();
+                let mut session = fixture.make_session(&client, &mut journal, &NoopCheckpoint);
+                session
+                    .prepare_signing_batch(&signing_id, &[batch_item])
+                    .await
+                    .unwrap();
+                session.sign_prepared_batch(&signing_id, 60, &[]).await
+            }
+        };
+
+        // Valid signing succeeds
+        assert_eq!(run_sign(None, None, None).await.unwrap().len(), 1);
+
+        // Nonce response: wrong keygen_session_id rejected; wrong signing_session_id rejected
+        assert!(run_sign(Some(SessionId::new_v7()), None, None)
+            .await
+            .is_err());
+        assert!(run_sign(None, Some(SessionId::new_v7()), None)
+            .await
+            .is_err());
+
+        // Final response: wrong signing_session_id
+        assert!(run_sign(
+            None,
+            None,
+            Some(Box::new(|_, kg, item| FinalSignatureResponse {
+                signing_session_id: SessionId::new_v7(),
+                keygen_session_id: kg.clone(),
+                participant_count: 2,
+                batch_results: vec![EnclaveBatchResult {
+                    batch_item_id: item,
+                    encrypted_final_signature: Some("cc".into()),
+                    encrypted_adaptor_signatures: None,
+                    error: None,
+                }],
+            })),
+        )
+        .await
+        .is_err());
+
+        // Final response: wrong keygen_session_id
+        assert!(run_sign(
+            None,
+            None,
+            Some(Box::new(|sg, _, item| FinalSignatureResponse {
+                signing_session_id: sg.clone(),
+                keygen_session_id: SessionId::new_v7(),
+                participant_count: 2,
+                batch_results: vec![EnclaveBatchResult {
+                    batch_item_id: item,
+                    encrypted_final_signature: Some("cc".into()),
+                    encrypted_adaptor_signatures: None,
+                    error: None,
+                }],
+            })),
+        )
+        .await
+        .is_err());
+
+        // Final response: wrong participant_count
+        assert!(run_sign(
+            None,
+            None,
+            Some(Box::new(|sg, kg, item| FinalSignatureResponse {
+                signing_session_id: sg.clone(),
+                keygen_session_id: kg.clone(),
+                participant_count: 99,
+                batch_results: vec![EnclaveBatchResult {
+                    batch_item_id: item,
+                    encrypted_final_signature: Some("cc".into()),
+                    encrypted_adaptor_signatures: None,
+                    error: None,
+                }],
+            })),
+        )
+        .await
+        .is_err());
+
+        // Final response: duplicate batch_results entry (len != expected, set == expected)
+        assert!(run_sign(
+            None,
+            None,
+            Some(Box::new(|sg, kg, item| FinalSignatureResponse {
+                signing_session_id: sg.clone(),
+                keygen_session_id: kg.clone(),
+                participant_count: 2,
+                batch_results: vec![
+                    EnclaveBatchResult {
+                        batch_item_id: item,
+                        encrypted_final_signature: Some("cc".into()),
+                        encrypted_adaptor_signatures: None,
+                        error: None,
+                    },
+                    EnclaveBatchResult {
+                        batch_item_id: item,
+                        encrypted_final_signature: Some("cc".into()),
+                        encrypted_adaptor_signatures: None,
+                        error: None,
+                    },
+                ],
+            })),
+        )
+        .await
+        .is_err());
+
+        // Final response: substituted batch_item_id (len == expected, set != expected)
+        assert!(run_sign(
+            None,
+            None,
+            Some(Box::new(|sg, kg, _| FinalSignatureResponse {
+                signing_session_id: sg.clone(),
+                keygen_session_id: kg.clone(),
+                participant_count: 2,
+                batch_results: vec![EnclaveBatchResult {
+                    batch_item_id: Uuid::now_v7(),
+                    encrypted_final_signature: Some("cc".into()),
+                    encrypted_adaptor_signatures: None,
+                    error: None,
+                }],
+            })),
+        )
+        .await
+        .is_err());
+    }
+}
