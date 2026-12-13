@@ -1,0 +1,138 @@
+# Order Up stages for tee8z/keymeld (matching Trupe's phased gate +
+# fuzz + batched mutation manifest). Order Up reads this file at the frozen base
+# commit; a candidate that edits it stops for manual review.
+version = 2
+
+[stages.fmt]
+name = "Formatting"
+trigger = ["quick"]
+argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "fmt", "--all", "--check"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 2
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "fuzz/**"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.clippy]
+name = "Clippy"
+trigger = ["quick"]
+argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]
+hours = 1
+jobs_per_shard = 6
+mem_per_shard_gb = 6
+paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.fuzz-check]
+name = "Fuzz targets typecheck"
+trigger = ["quick"]
+argv = ["nix", "develop", ".#fuzz", "--no-update-lock-file", "--command", "bash", "scripts/fuzz/fuzz.sh", "check"]
+hours = 1
+jobs_per_shard = 4
+mem_per_shard_gb = 6
+paths = ["crates/**", "fuzz/**", "Cargo.toml", "Cargo.lock"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.gate]
+name = "Full local gate"
+trigger = ["verification", "on-demand"]
+cwd = "."
+argv = ["bash", "scripts/local-gate.sh"]
+hours = 3
+jobs_per_shard = 6
+mem_per_shard_gb = 8
+notes = "Ordered verification gate covering formatting, nix-eval, fuzz target checks, clippy, unused dependency check (machete), property tests, and workspace nextest suite."
+
+[stages.gate.phases.format]
+name = "format"
+argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "format"]
+jobs_per_shard = 2
+fixtures = "checkout"
+mem_per_shard_gb = 2
+
+[stages.gate.phases.nix-eval]
+name = "nix-eval"
+argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "nix-eval"]
+jobs_per_shard = 2
+fixtures = "checkout"
+mem_per_shard_gb = 3
+
+[stages.gate.phases.fuzz]
+name = "fuzz"
+argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "fuzz"]
+jobs_per_shard = 4
+fixtures = "checkout"
+mem_per_shard_gb = 6
+background = true
+
+[stages.gate.phases.clippy]
+name = "clippy"
+argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "clippy"]
+jobs_per_shard = 6
+fixtures = "checkout"
+mem_per_shard_gb = 6
+
+[stages.gate.phases.machete]
+name = "machete"
+argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "machete"]
+jobs_per_shard = 2
+fixtures = "checkout"
+mem_per_shard_gb = 2
+
+[stages.gate.phases.proptest]
+name = "proptest"
+argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "proptest"]
+jobs_per_shard = 4
+fixtures = "checkout"
+mem_per_shard_gb = 6
+
+[stages.gate.phases.tests]
+name = "tests"
+argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "tests"]
+jobs_per_shard = 6
+fixtures = "checkout"
+mem_per_shard_gb = 8
+
+[stages.mutation]
+name = "Mutation campaign"
+trigger = ["on-demand", "post-merge-batch", "extended"]
+cwd = "."
+argv = ["nix", "develop", "--no-update-lock-file", "-c", "python3", "scripts/mutants/mutants.py", "all", "--incremental", "on"]
+hours = 24
+log_mib = 256
+env = { RUSTC_WRAPPER = "", CARGO_INCREMENTAL = "1" }
+jobs_per_shard = 8
+mem_per_shard_gb = 6
+isolation = "worktree"
+results_glob = "target/mutants/*/results-*.jsonl"
+merge_argv = ["nix", "develop", "--no-update-lock-file", "-c", "python3", "scripts/mutants/mutants.py", "report"]
+notes = "LLVM coverage-guided batched mutation testing across the workspace; incremental on and sccache off so mutated batches reuse compiled dependencies."
+
+[stages.fuzz-smoke]
+name = "Fuzz smoke run for a candidate"
+trigger = ["extended"]
+cwd = "."
+argv = ["nix", "develop", ".#fuzz", "--no-update-lock-file", "--command", "bash", "scripts/fuzz/fuzz.sh", "smoke"]
+hours = 2
+jobs_per_shard = 4
+mem_per_shard_gb = 6
+notes = "Bounded smoke run (2,000 inputs per target) across every libFuzzer target."
+
+[stages.fuzz]
+name = "Time-boxed fuzz campaign"
+trigger = ["scheduled"]
+cwd = "."
+argv = ["nix", "develop", ".#fuzz", "--no-update-lock-file", "--command", "bash", "scripts/fuzz/fuzz.sh", "campaign", "--time", "7200"]
+hours = 3
+jobs_per_shard = 4
+mem_per_shard_gb = 6
+notes = "Scheduled time-boxed libFuzzer campaign across all KeyMeld targets."
+
+[stages.flake-extended]
+name = "Full flake check"
+trigger = ["scheduled", "pre-release", "extended"]
+cwd = "."
+argv = ["nix", "flake", "check", "--no-update-lock-file", "--max-jobs", "1", "--print-build-logs"]
+hours = 4
+exclusive = true
+notes = "Full Nix flake build and checks; the gate itself runs nix flake check --no-build."
