@@ -3,6 +3,25 @@
 # commit; a candidate that edits it stops for manual review.
 version = 2
 
+[scope]
+cargo_workspace = true
+ignore = ["**/*.md", "docs/**", "LICENSE*"]
+escalate_all = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "flake.nix",
+  "flake.lock",
+  "nix/**",
+  ".cargo/**",
+  ".config/**",
+  ".sqlx/**",
+  "crates/keymeld-gateway/.sqlx/**",
+  "crates/keymeld-gateway/migrations/**",
+  "fuzz/**",
+  "scripts/local-gate.sh",
+  "scripts/fuzz/**",
+]
+
 [stages.fmt]
 name = "Formatting"
 trigger = ["quick"]
@@ -10,17 +29,17 @@ argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "fmt", 
 hours = 1
 jobs_per_shard = 2
 mem_per_shard_gb = 2
-paths = ["crates/**", "Cargo.toml", "Cargo.lock", "fuzz/**"]
+paths = ["crates/**", "examples/**", "Cargo.toml", "Cargo.lock", "fuzz/**"]
 always_on = ["flake.nix", "flake.lock"]
 
 [stages.clippy]
 name = "Clippy"
 trigger = ["quick"]
-argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]
+argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "clippy"]
 hours = 1
 jobs_per_shard = 6
 mem_per_shard_gb = 6
-paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
+paths = ["crates/**", "examples/**", "Cargo.toml", "Cargo.lock"]
 always_on = ["flake.nix", "flake.lock"]
 
 [stages.fuzz-check]
@@ -30,18 +49,18 @@ argv = ["nix", "develop", ".#fuzz", "--no-update-lock-file", "--command", "bash"
 hours = 1
 jobs_per_shard = 4
 mem_per_shard_gb = 6
-paths = ["crates/**", "fuzz/**", "Cargo.toml", "Cargo.lock"]
+paths = ["crates/**", "fuzz/**", "scripts/fuzz/**", "Cargo.toml", "Cargo.lock"]
 always_on = ["flake.nix", "flake.lock"]
 
 [stages.gate]
 name = "Full local gate"
-trigger = ["verification", "on-demand"]
+trigger = ["verification", "on-demand", "scheduled"]
 cwd = "."
 argv = ["bash", "scripts/local-gate.sh"]
 hours = 3
 jobs_per_shard = 6
 mem_per_shard_gb = 8
-notes = "Ordered verification gate covering formatting, nix-eval, fuzz target checks, clippy, unused dependency check (machete), property tests, and workspace nextest suite."
+notes = "Ordered verification gate covering formatting, nix-eval, fuzz target checks, clippy, unused dependency check (machete), property tests, and workspace nextest suite. Scoped to affected crates on PRs; full omnibus on scheduled/full runs."
 
 [stages.gate.phases.format]
 name = "format"
@@ -49,6 +68,8 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "format"]
 jobs_per_shard = 2
 fixtures = "checkout"
 mem_per_shard_gb = 2
+paths = ["crates/**", "examples/**", "fuzz/**", "Cargo.toml", "Cargo.lock"]
+always_on = ["flake.nix", "flake.lock"]
 
 [stages.gate.phases.nix-eval]
 name = "nix-eval"
@@ -56,6 +77,8 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "nix-eval"]
 jobs_per_shard = 2
 fixtures = "checkout"
 mem_per_shard_gb = 3
+paths = ["flake.nix", "flake.lock", "nix/**"]
+always_on = ["flake.nix", "flake.lock"]
 
 [stages.gate.phases.fuzz]
 name = "fuzz"
@@ -64,6 +87,8 @@ jobs_per_shard = 4
 fixtures = "checkout"
 mem_per_shard_gb = 6
 background = true
+paths = ["crates/keymeld-core/**", "crates/keymeld-gateway/**", "crates/keymeld-sdk/**", "fuzz/**", "scripts/fuzz/**", "Cargo.toml", "Cargo.lock"]
+always_on = ["flake.nix", "flake.lock"]
 
 [stages.gate.phases.clippy]
 name = "clippy"
@@ -71,6 +96,8 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "clippy"]
 jobs_per_shard = 6
 fixtures = "checkout"
 mem_per_shard_gb = 6
+paths = ["crates/**", "examples/**", "Cargo.toml", "Cargo.lock"]
+always_on = ["flake.nix", "flake.lock"]
 
 [stages.gate.phases.machete]
 name = "machete"
@@ -78,6 +105,8 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "machete"]
 jobs_per_shard = 2
 fixtures = "checkout"
 mem_per_shard_gb = 2
+paths = ["crates/**", "examples/**", "Cargo.toml", "Cargo.lock"]
+always_on = ["flake.nix", "flake.lock"]
 
 [stages.gate.phases.proptest]
 name = "proptest"
@@ -85,6 +114,8 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "proptest"]
 jobs_per_shard = 4
 fixtures = "checkout"
 mem_per_shard_gb = 6
+paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
+always_on = ["flake.nix", "flake.lock"]
 
 [stages.gate.phases.tests]
 name = "tests"
@@ -92,6 +123,8 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "tests"]
 jobs_per_shard = 6
 fixtures = "checkout"
 mem_per_shard_gb = 8
+paths = ["crates/**", "examples/**", "Cargo.toml", "Cargo.lock", ".sqlx/**"]
+always_on = ["flake.nix", "flake.lock"]
 
 [stages.mutation]
 name = "Mutation campaign"
