@@ -10,6 +10,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -19,10 +22,138 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || steps.filter.outputs.core == 'true'
+          || steps.filter.outputs.enclave == 'true'
+          || steps.filter.outputs.gateway == 'true'
+          || steps.filter.outputs.sdk == 'true'
+          || steps.filter.outputs.examples == 'true'
+          || steps.filter.outputs.workspace_root == 'true'
+          || steps.filter.outputs.fuzz == 'true'
+          || steps.filter.outputs.ci == 'true' }}
+      scripts_unit: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || steps.filter.outputs.scripts_unit == 'true'
+          || steps.filter.outputs.ci == 'true' }}
+      wasm: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || steps.filter.outputs.core == 'true'
+          || steps.filter.outputs.sdk == 'true'
+          || steps.filter.outputs.workspace_root == 'true'
+          || steps.filter.outputs.ci == 'true' }}
+      escrow: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || steps.filter.outputs.core == 'true'
+          || steps.filter.outputs.enclave == 'true'
+          || steps.filter.outputs.gateway == 'true'
+          || steps.filter.outputs.sdk == 'true'
+          || steps.filter.outputs.workspace_root == 'true'
+          || steps.filter.outputs.escrow_scripts == 'true'
+          || steps.filter.outputs.ci == 'true' }}
+      e2e_all: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || contains(github.event.pull_request.labels.*.name, 'run-e2e')
+          || steps.filter.outputs.core == 'true'
+          || steps.filter.outputs.enclave == 'true'
+          || steps.filter.outputs.gateway == 'true'
+          || steps.filter.outputs.sdk == 'true'
+          || steps.filter.outputs.workspace_root == 'true'
+          || steps.filter.outputs.e2e_harness == 'true'
+          || steps.filter.outputs.ci == 'true' }}
+      e2e_ui: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || steps.filter.outputs.ui == 'true'
+          || steps.filter.outputs.ci == 'true' }}
+    steps:
+      - name: Check out repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Detect changed paths
+        if: github.event_name == 'pull_request'
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          token: ${{ github.token }}
+          filters: |
+            core:
+              - 'crates/keymeld-core/**'
+            enclave:
+              - 'crates/keymeld-enclave/**'
+            gateway:
+              - 'crates/keymeld-gateway/**'
+            sdk:
+              - 'crates/keymeld-sdk/**'
+            examples:
+              - 'examples/**'
+            fuzz:
+              - 'fuzz/**'
+            workspace_root:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - '.config/**'
+              - '.sqlx/**'
+              - 'crates/keymeld-gateway/.sqlx/**'
+              - 'crates/keymeld-gateway/migrations/**'
+              - 'flake.nix'
+              - 'flake.lock'
+              - 'nix/**'
+            scripts_unit:
+              - 'scripts/**'
+              - 'config/**'
+              - 'deploy/**'
+            escrow_scripts:
+              - 'scripts/build-enclave-eif.sh'
+              - 'scripts/test-build-enclave-eif.sh'
+              - 'scripts/test-escrow-feature-graph.sh'
+            e2e_harness:
+              - 'examples/**'
+              - 'justfile'
+              - 'scripts/vsock-setup.sh'
+              - 'scripts/start-services.sh'
+              - 'scripts/start-bitcoin.sh'
+              - 'scripts/setup-regtest.sh'
+              - 'scripts/fund-wallets.sh'
+              - 'scripts/run-demo.sh'
+              - 'scripts/run-stress-test.sh'
+              - 'scripts/stress-test.sh'
+              - 'scripts/test-kms-e2e.sh'
+              - 'scripts/test-nitro-kms-e2e.sh'
+              - 'scripts/clean.sh'
+              - 'config/**'
+            ui:
+              - 'e2e/**'
+              - 'crates/keymeld-gateway/src/**'
+              - 'crates/keymeld-gateway/static/**'
+              - 'crates/keymeld-gateway/build.rs'
+            ci:
+              - '.github/workflows/ci.yml'
+
   # Build everything once, upload binaries for e2e tests
   build:
     name: Build
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip-e2e') && (needs.changes.outputs.e2e_all == 'true' || needs.changes.outputs.e2e_ui == 'true')"
     steps:
       - uses: actions/checkout@v4
 
@@ -73,6 +204,8 @@ jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v4
 
@@ -88,6 +221,8 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v4
 
@@ -103,6 +238,8 @@ jobs:
   machete:
     name: Machete
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v4
 
@@ -121,18 +258,23 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.scripts_unit == 'true'
     steps:
       - uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
+        if: needs.changes.outputs.rust == 'true'
         uses: actions-rust-lang/setup-rust-toolchain@v1
 
       - name: Install cargo-nextest
+        if: needs.changes.outputs.rust == 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
 
       - name: Run tests
+        if: needs.changes.outputs.rust == 'true'
         run: cargo nextest run --workspace --locked
 
       - name: Check measured bootstrap and KMS policy rendering
@@ -145,6 +287,8 @@ jobs:
   escrow-features:
     name: Escrow (${{ matrix.variant }})
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.escrow == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -169,10 +313,12 @@ jobs:
       - name: Check measured escrow build selection
         run: bash scripts/test-build-enclave-eif.sh
 
-  # WASM SDK build check
+  # WASM SDK build check (only when keymeld-core, keymeld-sdk, or workspace root/Nix change)
   wasm:
     name: WASM SDK
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.wasm == 'true'
     steps:
       - uses: actions/checkout@v4
 
@@ -204,8 +350,8 @@ jobs:
   e2e-test:
     # ubuntu-latest (26.04) has no vmw_vsock_loopback, so the enclaves' vsock connections time out.
     runs-on: ubuntu-24.04
-    needs: [build]
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip-e2e')"
+    needs: [changes, build]
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip-e2e') && needs.changes.outputs.e2e_all == 'true'"
     strategy:
       fail-fast: false
       matrix:
@@ -237,9 +383,6 @@ jobs:
           - name: single-enclave
             command: just test-single-enclave
             timeout: 20
-          - name: ui-playwright
-            command: just test-ui-e2e
-            timeout: 15
     name: E2E - ${{ matrix.test.name }}
     timeout-minutes: ${{ matrix.test.timeout }}
     steps:
@@ -284,19 +427,6 @@ jobs:
           echo "AUTOMATED_RUN=true" >> "$GITHUB_ENV"
           ./scripts/vsock-setup.sh setup
 
-      - name: Setup Node.js for Playwright
-        if: matrix.test.name == 'ui-playwright'
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Install Playwright browsers
-        if: matrix.test.name == 'ui-playwright'
-        run: |
-          cd e2e
-          npm install
-          npx playwright install chromium --with-deps
-
       - name: Run ${{ matrix.test.name }}
         env:
           KEYMELD_E2E_TMPDIR: ${{ runner.temp }}
@@ -319,8 +449,84 @@ jobs:
             ${{ runner.temp }}/keymeld-authorization-e2e.*/
           retention-days: 7
 
+  # UI Playwright end-to-end test (runs on UI/gateway changes or full E2E runs)
+  e2e-ui:
+    name: E2E - ui-playwright
+    # ubuntu-latest (26.04) has no vmw_vsock_loopback, so the enclaves' vsock connections time out.
+    runs-on: ubuntu-24.04
+    needs: [changes, build]
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip-e2e') && (needs.changes.outputs.e2e_all == 'true' || needs.changes.outputs.e2e_ui == 'true')"
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore development shell outputs
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/nix-cache
+          key: nix-devshell-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**') }}
+          restore-keys: nix-devshell-${{ runner.arch }}-
+      - run: mkdir -p "$RUNNER_TEMP/nix-cache"
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            extra-substituters = file://${{ runner.temp }}/nix-cache?trusted=1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cmd-format: nix develop -c {0}
+          shared-key: ci-nix-e2e
+          key: ${{ hashFiles('flake.nix', 'flake.lock', 'nix/**') }}
+          save-if: false
+
+      - name: Download pre-built binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: keymeld-binaries
+          path: target/debug/
+
+      - name: Make binaries executable
+        run: chmod +x target/debug/keymeld-* target/debug/keymeld_*
+
+      - name: Set up VSock for CI
+        run: |
+          echo "CI=true" >> "$GITHUB_ENV"
+          echo "AUTOMATED_RUN=true" >> "$GITHUB_ENV"
+          ./scripts/vsock-setup.sh setup
+
+      - name: Setup Node.js for Playwright
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Playwright browsers
+        run: |
+          cd e2e
+          npm install
+          npx playwright install chromium --with-deps
+
+      - name: Run ui-playwright
+        env:
+          KEYMELD_E2E_TMPDIR: ${{ runner.temp }}
+        run: |
+          SKIP_BUILD=1 nix develop -c just clean || true
+          IN_NIX_SHELL=1 SKIP_BUILD=1 nix develop -c just test-ui-e2e
+
+      - name: Upload e2e logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs-ui-playwright-${{ github.run_id }}
+          path: |
+            logs/
+            data/
+            *.log
+            ${{ runner.temp }}/keymeld-authorization-e2e.*/
+          retention-days: 7
+
       - name: Upload Playwright report on failure
-        if: failure() && matrix.test.name == 'ui-playwright'
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: playwright-report-${{ github.run_id }}
