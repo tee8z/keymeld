@@ -5,6 +5,9 @@ version = 2
 
 [scope]
 cargo_workspace = true
+# Warn on workspace library pub items left with no non-test caller (warn mode preserves external keymeld-sdk consumers; LAB-172 / LAB-183).
+dead_dependency_items = "warn"
+dead_dependency_items_scheduled = "warn"
 ignore = ["**/*.md", "docs/**", "LICENSE*"]
 escalate_all = [
   "Cargo.toml",
