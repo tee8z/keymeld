@@ -581,11 +581,7 @@ fn migration_checksums_are_the_sha384_of_each_file() {
             .find(|m| m.version == version && m.migration_type.is_up_migration())
             .unwrap_or_else(|| panic!("{name} is not embedded"));
         let text = std::fs::read(path).unwrap();
-        assert_eq!(
-            &migration.checksum[..],
-            Sha384::digest(text).as_slice(),
-            "{name}"
-        );
+        assert_eq!(&migration.checksum[..], &Sha384::digest(text)[..], "{name}");
         checked += 1;
     }
     assert!(checked > 0, "no migrations found");

@@ -607,7 +607,7 @@ impl RegistrationAuthorization {
     ) -> Result<(), KeyMeldError> {
         self.verify_commitment(manifest)?;
         let hash = Sha256::digest(hex::decode(ciphertext).map_err(KeyMeldError::HexDecodeError)?);
-        if hash.as_slice() != self.ciphertext_hash {
+        if hash[..] != self.ciphertext_hash[..] {
             return Err(invalid("Registration encrypted payload was changed"));
         }
         Ok(())

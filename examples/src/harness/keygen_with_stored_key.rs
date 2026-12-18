@@ -238,10 +238,7 @@ impl KeygenWithStoredKeyE2ETest {
         hasher.update(timestamp.to_le_bytes());
         let hash = hasher.finalize();
 
-        let hash_array: [u8; 32] = hash
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("Hash is not 32 bytes"))?;
+        let hash_array: [u8; 32] = hash.into();
 
         let secp = Secp256k1::signing_only();
         let message = Message::from_digest(hash_array);

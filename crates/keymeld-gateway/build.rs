@@ -5,6 +5,7 @@ use walkdir::WalkDir;
 
 fn main() {
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let out_dir = Path::new(&env::var("OUT_DIR").unwrap()).to_path_buf();
     let templates = Path::new(&manifest).join("src/templates");
     let output = Path::new(&manifest).join("static");
 
@@ -17,8 +18,20 @@ fn main() {
         clean_old_bundles(&output);
     }
 
-    // Track changes for JS and CSS
+    // Track changes for JS, CSS, and vendored assets
     println!("cargo:rerun-if-changed={}", templates.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        output.join("styles.css").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        output.join("vendor/bulma/1.0.4/bulma.min.css").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        output.join("vendor/htmx/4.0.0/htmx.min.js").display()
+    );
     for entry in WalkDir::new(&templates).into_iter().filter_map(|e| e.ok()) {
         let ext = entry.path().extension().and_then(|e| e.to_str());
         if matches!(ext, Some("js") | Some("css")) {
@@ -28,11 +41,11 @@ fn main() {
 
     let _ = fs::create_dir_all(&output);
 
-    build_js(&templates, &output);
-    build_css(&templates, &output);
+    build_js(&templates, &output, &out_dir);
+    build_css(&templates, &output, &out_dir);
 }
 
-fn build_js(templates: &Path, output: &Path) {
+fn build_js(templates: &Path, output: &Path, out_dir: &Path) {
     let mut files: Vec<_> = WalkDir::new(templates)
         .into_iter()
         .filter_map(|e| e.ok())
@@ -63,8 +76,11 @@ fn build_js(templates: &Path, output: &Path) {
     let hash = hex::encode(Sha256::digest(minified.as_bytes()));
     let short = &hash[..8];
 
-    let _ = fs::write(output.join(format!("app.{}.min.js", short)), &minified);
+    let hashed_js = format!("app.{short}.min.js");
+    fs::write(out_dir.join("app.min.js"), &minified).expect("write OUT_DIR/app.min.js");
+    let _ = fs::write(output.join(&hashed_js), &minified);
     let _ = fs::write(output.join("app.min.js"), &minified);
+    println!("cargo:rustc-env=KEYMELD_APP_JS_FILE={hashed_js}");
 
     if env::var("PROFILE").map_or(true, |p| p != "release") {
         let _ = fs::write(output.join("app.debug.js"), &combined);
@@ -73,7 +89,7 @@ fn build_js(templates: &Path, output: &Path) {
     println!("cargo:warning=Built app.min.js ({} bytes)", minified.len());
 }
 
-fn build_css(templates: &Path, output: &Path) {
+fn build_css(templates: &Path, output: &Path, out_dir: &Path) {
     let mut combined = String::new();
 
     // Base styles first
@@ -114,8 +130,11 @@ fn build_css(templates: &Path, output: &Path) {
     let hash = hex::encode(Sha256::digest(minified.as_bytes()));
     let short = &hash[..8];
 
-    let _ = fs::write(output.join(format!("styles.{}.min.css", short)), &minified);
+    let hashed_css = format!("styles.{short}.min.css");
+    fs::write(out_dir.join("styles.min.css"), &minified).expect("write OUT_DIR/styles.min.css");
+    let _ = fs::write(output.join(&hashed_css), &minified);
     let _ = fs::write(output.join("styles.min.css"), &minified);
+    println!("cargo:rustc-env=KEYMELD_STYLES_FILE={hashed_css}");
 
     println!(
         "cargo:warning=Built styles.min.css ({} bytes)",

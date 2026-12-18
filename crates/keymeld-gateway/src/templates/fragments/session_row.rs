@@ -61,7 +61,7 @@ impl SessionState {
             SessionState::Reserved => "tag is-reserved",
             SessionState::CollectingParticipants => "tag is-collecting",
             SessionState::Initializing => "tag is-initializing",
-            SessionState::Processing => "tag is-initializing",
+            SessionState::Processing => "tag is-processing",
             SessionState::Completed => "tag is-completed",
             SessionState::Failed => "tag is-failed",
         }
@@ -81,14 +81,18 @@ pub fn session_row(session: &SessionView) -> Markup {
         session.participants_registered, session.participants_required
     );
     let progress_complete = session.participants_registered >= session.participants_required;
+    let detail_url = format!("/sessions/{}", session.id);
 
     html! {
-        tr class="is-clickable"
-           hx-get=(format!("/sessions/{}", session.id))
-           hx-target="#main-content"
-           hx-push-url="true" {
+        tr class="is-clickable" data-row-link="true" {
             td {
-                span class="session-id truncate" title=(session.id) {
+                a class="session-id-link"
+                  href=(detail_url)
+                  hx-get=(detail_url)
+                  hx-target="#main-content"
+                  hx-push-url="true"
+                  title=(session.id)
+                  aria-label=(format!("Open session {}", session.id)) {
                     (truncated_id)
                 }
             }
@@ -106,15 +110,15 @@ pub fn session_row(session: &SessionView) -> Markup {
                 span class=(if progress_complete { "progress-text is-complete" } else { "progress-text" }) {
                     (progress)
                     @if progress_complete {
-                        " " (checkmark_icon())
+                        (checkmark_icon())
                     }
                 }
             }
             td class="is-hidden-mobile" {
                 @if let Some(enclave_id) = session.enclave_id {
-                    span class="tag is-light" { "enc-" (enclave_id) }
+                    span class="tag is-enclave" { "enc-" (enclave_id) }
                 } @else {
-                    span class="has-text-grey" { "-" }
+                    span class="km-muted" { "—" }
                 }
             }
             td class="is-hidden-mobile" {
@@ -128,7 +132,7 @@ pub fn session_row(session: &SessionView) -> Markup {
                         span class="timestamp" { (expires) }
                     }
                 } @else {
-                    span class="has-text-grey" { "-" }
+                    span class="km-muted" { "—" }
                 }
             }
         }
@@ -139,7 +143,7 @@ fn checkmark_icon() -> Markup {
     html! {
         svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24"
             fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"
-            stroke-linejoin="round" style="vertical-align: middle;" {
+            stroke-linejoin="round" aria-hidden="true" {
             polyline points="20 6 9 17 4 12" {}
         }
     }
