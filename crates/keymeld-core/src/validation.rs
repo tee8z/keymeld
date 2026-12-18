@@ -516,4 +516,41 @@ mod adaptor_validation_tests {
         assert_eq!(dec_map.len(), 1);
         assert_eq!(dec_map[&adaptor_id].signature_scalar, vec![1; 32]);
     }
+
+    #[test]
+    fn adaptor_hint_scalar_and_hash_reject_non_32_byte_lengths() {
+        for invalid_hint in [
+            AdaptorHint::Scalar(vec![0x11; 31]),
+            AdaptorHint::Scalar(vec![0x11; 33]),
+            AdaptorHint::Hash(vec![0x22; 31]),
+            AdaptorHint::Hash(vec![0x22; 33]),
+        ] {
+            let cfg = AdaptorConfig::single(point()).with_hints(vec![invalid_hint]);
+            assert!(validate_decrypted_adaptor_configs(&[cfg]).is_err());
+        }
+    }
+
+    #[test]
+    fn empty_session_and_signature_inputs_and_hint_roundtrip_preserve_values() {
+        let secret = generate_session_secret().unwrap();
+
+        assert_eq!(decrypt_session_data("", &secret).unwrap(), "");
+        assert!(decrypt_adaptor_signatures_with_secret("", &secret)
+            .unwrap()
+            .is_empty());
+
+        let config =
+            AdaptorConfig::single(point()).with_hints(vec![AdaptorHint::Scalar(vec![0x33; 32])]);
+        let encrypted =
+            encrypt_adaptor_configs_for_client(std::slice::from_ref(&config), &secret).unwrap();
+
+        let decrypted = decrypt_adaptor_configs(&encrypted, &secret).unwrap();
+        assert_eq!(decrypted.len(), 1);
+        assert_eq!(decrypted[0].adaptor_id, config.adaptor_id);
+        assert_eq!(decrypted[0].adaptor_points, config.adaptor_points);
+        assert!(matches!(
+            decrypted[0].hints.as_deref(),
+            Some([AdaptorHint::Scalar(bytes)]) if bytes == &[0x33; 32]
+        ));
+    }
 }
