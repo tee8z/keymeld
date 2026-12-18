@@ -560,6 +560,7 @@ impl Application {
         let app = Router::new()
             .merge(ui_routes)
             .nest("/api/v1", api_routes)
+            .merge(embedded_ui_asset_routes())
             .merge(static_file_routes(&static_dir));
 
         // The request context wraps metrics, so slow-request warnings carry the rid.
@@ -657,6 +658,32 @@ async fn authenticate_operator(
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     response
+}
+
+fn embedded_ui_asset_routes<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    use axum::http::{header, StatusCode};
+
+    let mut router = Router::new();
+    for &(url, content_type, body) in crate::templates::layouts::EMBEDDED_UI_ASSETS {
+        router = router.route(
+            url,
+            get(move || async move {
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, content_type),
+                        (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    body,
+                )
+            }),
+        );
+    }
+    router
 }
 
 fn static_file_routes<S>(static_dir: impl AsRef<std::path::Path>) -> Router<S>
@@ -1309,7 +1336,7 @@ mod tests {
                 let (status, _, body) = enabled.request_with_body("GET", path, headers, "").await;
                 assert_eq!(status, 401, "{path}: {body}");
             }
-            let (status, headers, _) = enabled
+            let (status, headers, body) = enabled
                 .request_with_body(
                     "GET",
                     path,
@@ -1317,7 +1344,13 @@ mod tests {
                     "",
                 )
                 .await;
-            assert_eq!(status, 200, "{path}");
+            if path.starts_with("/sessions/") {
+                assert_eq!(status, 404, "{path}");
+                assert!(body.contains("Session Not Found"), "{path}: {body}");
+                assert!(!body.contains("<!DOCTYPE html>"), "{path}: {body}");
+            } else {
+                assert_eq!(status, 200, "{path}");
+            }
             assert!(headers.contains("cache-control: no-store"));
         }
         // This utility route does not depend on a running enclave. The UI's
@@ -1823,6 +1856,34 @@ mod tests {
         assert_eq!(server.request("POST", "/static/app.js").await.0, 405);
         assert_eq!(server.request("GET", "/static/missing.js").await.0, 404);
         assert_eq!(server.request("GET", "/static/nested/").await.0, 404);
+    }
+
+    #[tokio::test]
+    async fn embedded_ui_assets_are_served_without_static_dir_build_outputs() {
+        let empty_dir = TempDir::new().unwrap();
+        let server = StaticTestServer::start_router(
+            embedded_ui_asset_routes().merge(static_file_routes(empty_dir.path())),
+        )
+        .await;
+
+        for &(url, mime, _) in crate::templates::layouts::EMBEDDED_UI_ASSETS {
+            let (status, headers, body) = server.request("GET", url).await;
+            assert_eq!(status, 200, "{url}");
+            assert!(
+                headers.contains(&format!("content-type: {mime}")),
+                "{url}: {headers}"
+            );
+            assert!(!body.is_empty(), "{url} returned empty body");
+        }
+
+        let (status, _, js_body) = server
+            .request("GET", crate::templates::layouts::APP_JS_URL)
+            .await;
+        assert_eq!(status, 200);
+        assert!(
+            js_body.contains("theme-toggle"),
+            "embedded app bundle must include theme toggle handler"
+        );
     }
 
     #[tokio::test]

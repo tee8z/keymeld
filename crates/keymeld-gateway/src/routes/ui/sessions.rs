@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     response::Html,
 };
 use keymeld_core::identifiers::SessionId;
@@ -11,39 +11,48 @@ use crate::{
     handlers::AppState,
     templates::{
         fragments::{session_row::SessionState, session_row::SessionType, SessionView},
+        layouts::{htmx_fragment, CurrentPage},
         pages::{
-            session_detail_page,
+            session_detail_content, session_detail_page, session_detail_title,
+            session_not_found_content, session_not_found_page,
             sessions::{ParticipantView, SessionDetailView},
-            sessions_content, sessions_page,
+            sessions_content, sessions_page, SESSIONS_TITLE,
         },
     },
 };
 
 /// Handler for sessions page (GET /sessions)
-/// Returns full page for normal requests, just content for HTMX requests
+/// Returns full page for normal requests, just content + OOB nav/title for HTMX requests
 pub async fn sessions_handler(headers: HeaderMap, State(state): State<AppState>) -> Html<String> {
     let sessions = build_session_views(&state, None).await;
 
     if headers.contains_key("hx-request") {
-        Html(sessions_content(&sessions).into_string())
+        Html(
+            htmx_fragment(
+                SESSIONS_TITLE,
+                CurrentPage::Sessions,
+                sessions_content(&sessions),
+            )
+            .into_string(),
+        )
     } else {
         Html(sessions_page(&sessions).into_string())
     }
 }
 
 /// Handler for session detail page (GET /sessions/{session_id})
-/// Returns full page for normal requests, just content for HTMX requests
+/// Returns full page for normal requests, just content + OOB nav/title for HTMX requests
 pub async fn session_detail_handler(
     headers: HeaderMap,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-) -> Html<String> {
+) -> (StatusCode, Html<String>) {
     let is_htmx = headers.contains_key("hx-request");
 
     let session_id_parsed = match SessionId::parse(&session_id) {
         Ok(id) => id,
         Err(_) => {
-            return Html(crate::templates::pages::sessions_page(&[]).into_string());
+            return not_found_response(is_htmx, &session_id);
         }
     };
 
@@ -79,11 +88,7 @@ pub async fn session_detail_handler(
             participants,
         };
 
-        return if is_htmx {
-            Html(crate::templates::pages::session_detail_content(&detail).into_string())
-        } else {
-            Html(session_detail_page(&detail).into_string())
-        };
+        return detail_response(is_htmx, &detail);
     }
 
     // Try signing session
@@ -124,15 +129,53 @@ pub async fn session_detail_handler(
             participants,
         };
 
-        return if is_htmx {
-            Html(crate::templates::pages::session_detail_content(&detail).into_string())
-        } else {
-            Html(session_detail_page(&detail).into_string())
-        };
+        return detail_response(is_htmx, &detail);
     }
 
-    // Session not found - return to sessions list
-    Html(sessions_page(&[]).into_string())
+    not_found_response(is_htmx, &session_id)
+}
+
+fn detail_response(is_htmx: bool, detail: &SessionDetailView) -> (StatusCode, Html<String>) {
+    if is_htmx {
+        let title = session_detail_title(&detail.id);
+        (
+            StatusCode::OK,
+            Html(
+                htmx_fragment(
+                    &title,
+                    CurrentPage::Sessions,
+                    session_detail_content(detail),
+                )
+                .into_string(),
+            ),
+        )
+    } else {
+        (
+            StatusCode::OK,
+            Html(session_detail_page(detail).into_string()),
+        )
+    }
+}
+
+fn not_found_response(is_htmx: bool, session_id: &str) -> (StatusCode, Html<String>) {
+    if is_htmx {
+        (
+            StatusCode::NOT_FOUND,
+            Html(
+                htmx_fragment(
+                    "KeyMeld Admin - Session Not Found",
+                    CurrentPage::Sessions,
+                    session_not_found_content(session_id),
+                )
+                .into_string(),
+            ),
+        )
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Html(session_not_found_page(session_id).into_string()),
+        )
+    }
 }
 
 pub async fn build_session_views(state: &AppState, limit: Option<usize>) -> Vec<SessionView> {

@@ -4,17 +4,25 @@ use crate::{
     handlers::AppState,
     templates::{
         fragments::EnclaveView,
-        pages::{enclaves_content, enclaves_page},
+        layouts::{htmx_fragment, CurrentPage},
+        pages::{enclaves_content, enclaves_page, ENCLAVES_TITLE},
     },
 };
 
 /// Handler for enclaves page (GET /enclaves)
-/// Returns full page for normal requests, just content for HTMX requests
+/// Returns full page for normal requests, just content + OOB nav/title for HTMX requests
 pub async fn enclaves_handler(headers: HeaderMap, State(state): State<AppState>) -> Html<String> {
     let enclaves = build_enclave_views(&state).await;
 
     if headers.contains_key("hx-request") {
-        Html(enclaves_content(&enclaves).into_string())
+        Html(
+            htmx_fragment(
+                ENCLAVES_TITLE,
+                CurrentPage::Enclaves,
+                enclaves_content(&enclaves),
+            )
+            .into_string(),
+        )
     } else {
         Html(enclaves_page(&enclaves).into_string())
     }

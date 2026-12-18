@@ -190,11 +190,7 @@ fn validate_approval_signature(
     })?;
 
     // Create the message for verification
-    let approval_hash_array: [u8; 32] = approval_hash.as_slice().try_into().map_err(|_| {
-        EnclaveError::Validation(ValidationError::Other(
-            "Approval hash is not 32 bytes".to_string(),
-        ))
-    })?;
+    let approval_hash_array: [u8; 32] = approval_hash.into();
     let msg = Message::from_digest(approval_hash_array);
 
     // Verify the signature
@@ -607,7 +603,7 @@ mod tests {
         hasher.update(timestamp.to_le_bytes());
         let approval_hash = hasher.finalize();
 
-        let approval_hash_array: [u8; 32] = approval_hash.as_slice().try_into().unwrap();
+        let approval_hash_array: [u8; 32] = approval_hash.into();
         let msg = Message::from_digest(approval_hash_array);
 
         let sig = secp.sign_ecdsa(msg, auth_secret_key);

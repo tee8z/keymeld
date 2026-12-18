@@ -13,19 +13,31 @@ test.describe("KeyMeld UI", () => {
   });
 
   test.describe("Dashboard", () => {
-    test("loads successfully", async ({ page }) => {
+    test("loads successfully with self-hosted assets only", async ({ page, baseURL }) => {
+      const gatewayOrigin = new URL(baseURL!).origin;
+      const thirdPartyRequests: string[] = [];
+      page.on("request", (req) => {
+        if (new URL(req.url()).origin !== gatewayOrigin) {
+          thirdPartyRequests.push(req.url());
+        }
+      });
+
       await page.goto("/");
 
       // Check page title
       await expect(page).toHaveTitle(/KeyMeld/);
 
-      // Check navbar is present
+      // Check navbar, main landmark, and skip link are present
       await expect(page.locator("nav.navbar")).toBeVisible();
+      await expect(page.locator("main#main-content")).toBeVisible();
+      await expect(page.locator("a.skip-link")).toHaveAttribute("href", "#main-content");
 
       // Check main title "KeyMeld Admin" is visible
       await expect(
         page.getByRole("heading", { name: /KeyMeld Admin/i }),
       ).toBeVisible();
+
+      expect(thirdPartyRequests).toEqual([]);
     });
 
     test("displays stats cards", async ({ page }) => {
@@ -133,20 +145,24 @@ test.describe("KeyMeld UI", () => {
   });
 
   test.describe("Navigation", () => {
-    test("navbar links work correctly", async ({ page }) => {
+    test("navbar links work correctly and keep active state in sync", async ({ page }) => {
       await page.goto("/");
+      await expect(page.getByRole("link", { name: /Dashboard/i })).toHaveAttribute("aria-current", "page");
 
       // Navigate to Sessions
       await page.getByRole("link", { name: /Sessions/i }).click();
       await expect(page).toHaveURL(/\/sessions/);
+      await expect(page.getByRole("link", { name: /Sessions/i })).toHaveAttribute("aria-current", "page");
 
       // Navigate to Enclaves
       await page.getByRole("link", { name: /Enclaves/i }).click();
       await expect(page).toHaveURL(/\/enclaves/);
+      await expect(page.getByRole("link", { name: /Enclaves/i })).toHaveAttribute("aria-current", "page");
 
       // Navigate back to Dashboard
       await page.getByRole("link", { name: /Dashboard/i }).click();
       await expect(page).toHaveURL(/\/$/);
+      await expect(page.getByRole("link", { name: /Dashboard/i })).toHaveAttribute("aria-current", "page");
     });
 
     test("brand link returns to dashboard", async ({ page }) => {
@@ -159,12 +175,22 @@ test.describe("KeyMeld UI", () => {
   });
 
   test.describe("Theme Toggle", () => {
-    test("theme toggle is present", async ({ page }) => {
+    test("theme toggle switches data-theme and aria-pressed", async ({ page }) => {
       await page.goto("/");
 
-      // Check for theme toggle button (has id="theme-toggle")
       const themeToggle = page.locator("#theme-toggle");
       await expect(themeToggle).toBeVisible();
+      const beforeTheme = await page.locator("html").getAttribute("data-theme");
+      const expectedAfter = beforeTheme === "dark" ? "light" : "dark";
+      await themeToggle.click();
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-theme",
+        expectedAfter,
+      );
+      await expect(themeToggle).toHaveAttribute(
+        "aria-pressed",
+        expectedAfter === "dark" ? "true" : "false",
+      );
     });
   });
 

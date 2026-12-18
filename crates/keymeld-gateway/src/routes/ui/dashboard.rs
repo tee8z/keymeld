@@ -4,22 +4,29 @@ use crate::{
     handlers::AppState,
     templates::{
         fragments::AdminStats,
-        pages::{dashboard_content, dashboard_page},
+        layouts::{htmx_fragment, CurrentPage},
+        pages::{dashboard_content, dashboard_page, DASHBOARD_TITLE},
     },
 };
 
 use super::{enclaves::build_enclave_views, sessions::build_session_views};
 
 /// Handler for dashboard page (GET /)
-/// Returns full page for normal requests, just content for HTMX requests
+/// Returns full page for normal requests, just content + OOB nav/title for HTMX requests
 pub async fn dashboard_handler(headers: HeaderMap, State(state): State<AppState>) -> Html<String> {
     let stats = build_admin_stats(&state).await;
     let recent_sessions = build_session_views(&state, Some(10)).await;
     let enclaves = build_enclave_views(&state).await;
 
-    // Check if this is an HTMX request
     if headers.contains_key("hx-request") {
-        Html(dashboard_content(&stats, &recent_sessions, &enclaves).into_string())
+        Html(
+            htmx_fragment(
+                DASHBOARD_TITLE,
+                CurrentPage::Dashboard,
+                dashboard_content(&stats, &recent_sessions, &enclaves),
+            )
+            .into_string(),
+        )
     } else {
         Html(dashboard_page(&stats, &recent_sessions, &enclaves).into_string())
     }

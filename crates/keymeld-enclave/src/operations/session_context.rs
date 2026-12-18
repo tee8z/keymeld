@@ -491,7 +491,7 @@ mod retry_tests {
         let digest = processed(&command).exact_retry.unwrap().digest;
         assert_eq!(
             digest.as_slice(),
-            Sha256::digest(bincode::serialize(&command).unwrap()).as_slice()
+            &Sha256::digest(bincode::serialize(&command).unwrap())[..]
         );
     }
 
