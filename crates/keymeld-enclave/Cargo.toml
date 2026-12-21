@@ -56,7 +56,7 @@ proptest = { workspace = true }
 keymeld-sdk = { path = "../keymeld-sdk" }
 axum = { workspace = true }
 base64 = "0.23"
-spki = "0.7.3"
+spki = "0.8.1"
 
 [[bin]]
 name = "keymeld-enclave"
