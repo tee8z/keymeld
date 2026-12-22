@@ -155,6 +155,11 @@ jobs:
     needs: [changes]
     if: "!contains(github.event.pull_request.labels.*.name, 'skip-e2e') && (needs.changes.outputs.e2e_all == 'true' || needs.changes.outputs.e2e_ui == 'true')"
     steps:
+      - &cargo-user-agent
+        name: Exclude project CI from crates.io download counts
+        if: github.repository == 'tee8z/keymeld'
+        shell: bash
+        run: echo 'CARGO_HTTP_USER_AGENT=tee8z-build/1.0' >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
 
       - name: Free build space in the background
@@ -207,6 +212,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
@@ -224,6 +230,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
@@ -241,6 +248,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
@@ -261,6 +269,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.scripts_unit == 'true'
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
@@ -296,6 +305,7 @@ jobs:
           - variant: base
             features: keymeld-enclave/escrow,keymeld-gateway/escrow,keymeld-sdk/escrow
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -320,6 +330,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.wasm == 'true'
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
@@ -386,6 +397,7 @@ jobs:
     name: E2E - ${{ matrix.test.name }}
     timeout-minutes: ${{ matrix.test.timeout }}
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@v4
 
       # The release workflow on master caches the patched OpenSSL and other
@@ -458,6 +470,7 @@ jobs:
     if: "!contains(github.event.pull_request.labels.*.name, 'skip-e2e') && (needs.changes.outputs.e2e_all == 'true' || needs.changes.outputs.e2e_ui == 'true')"
     timeout-minutes: 15
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@v4
 
       - name: Restore development shell outputs
