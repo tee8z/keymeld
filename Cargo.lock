@@ -2916,7 +2916,7 @@ dependencies = [
  "serde_cbor",
  "serde_json",
  "sha2 0.10.9",
- "spki 0.7.3",
+ "spki 0.8.1",
  "thiserror 2.0.21",
  "time",
  "tokio",
