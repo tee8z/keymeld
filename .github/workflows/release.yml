@@ -108,6 +108,11 @@ jobs:
     needs: prepare-release
     runs-on: ubuntu-latest
     steps:
+      - &cargo-user-agent
+        name: Exclude project CI from crates.io download counts
+        if: github.repository == 'tee8z/keymeld'
+        shell: bash
+        run: echo 'CARGO_HTTP_USER_AGENT=tee8z-build/1.0' >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare-release.outputs.sha }}
@@ -137,6 +142,7 @@ jobs:
     needs: prepare-release
     runs-on: ubuntu-latest
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare-release.outputs.sha }}
@@ -160,6 +166,7 @@ jobs:
       # Warm passes delete the caches their new one replaces.
       actions: write
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare-release.outputs.sha }}
@@ -230,6 +237,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare-release.outputs.sha }}
@@ -307,6 +315,7 @@ jobs:
     needs: prepare-release
     runs-on: ubuntu-latest
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare-release.outputs.sha }}
