@@ -26,7 +26,7 @@ hex = { workspace = true }
 base64 = "0.23"
 subtle = "2.5.0"
 coset = "0.4.2"
-p384 = { version = "0.13.1", default-features = false, features = ["ecdsa", "std", "pkcs8"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "std", "pkcs8"] }
 rustls-webpki = { version = "0.103.15", default-features = false, features = ["std"] }
 rustls-pki-types = "1.12"
 x509-cert = { version = "0.3.0", default-features = false, features = ["std"] }
