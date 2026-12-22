@@ -107,7 +107,12 @@ async fn invalid_limits_fail_before_creating_the_database() {
 #[tokio::test]
 async fn cloned_databases_serialize_writes_and_reply_only_after_commit() {
     let directory = tempfile::tempdir().unwrap();
-    let (db, writer) = Database::open_with_capacity(&config(&directory), 128)
+    // All 100 queue waits start behind the held transaction. The last request
+    // must wait for every preceding FULL-sync commit on the same SQLite writer.
+    let mut configuration = config(&directory);
+    configuration.connection_timeout_secs = 30;
+    let queue_wait = Duration::from_secs(configuration.connection_timeout_secs);
+    let (db, writer) = Database::open_with_capacity(&configuration, 128)
         .await
         .unwrap();
     let (shutdown, task) = start(writer);
@@ -142,7 +147,13 @@ async fn cloned_databases_serialize_writes_and_reply_only_after_commit() {
     }
     assert_eq!(nonce_count(&db).await, 0);
     release.send(()).unwrap();
-    bounded(futures::future::join_all(requests)).await;
+    // Allow the last request to commit and check visibility after its queue wait.
+    timeout(
+        queue_wait + TEST_TIMEOUT,
+        futures::future::join_all(requests),
+    )
+    .await
+    .expect("cloned writes and visibility checks timed out");
     assert_eq!(nonce_count(&db).await, 101);
     shutdown.cancel();
     bounded(task).await.unwrap().unwrap();
