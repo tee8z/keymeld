@@ -25,7 +25,7 @@ secp256k1 = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json", "gzip"], optional = true }
 tokio = { workspace = true, features = ["time"], optional = true }
 flate2 = { version = "1.1", optional = true }
-gloo-timers = { version = "0.3", features = ["futures"], optional = true }
+gloo-timers = { version = "0.4", features = ["futures"], optional = true }
 futures = { workspace = true, optional = true }
 utoipa = { version = "6.0.0", features = ["uuid"], optional = true }
 dlctix = { version = "0.2.1", optional = true }
